@@ -1,3 +1,16 @@
+# Lith 0.23.0
+
+**[Download Windows](https://github.com/skarn03/lith/releases/latest/download/Lith-Windows.exe)** · **[Download Mac (Apple Silicon)](https://github.com/skarn03/lith/releases/latest/download/Lith-Mac-AppleSilicon.dmg)** · **[Download Mac (Intel)](https://github.com/skarn03/lith/releases/latest/download/Lith-Mac-Intel.dmg)**
+
+- The installer opens the redesigned Lith Studio with charcoal and soft ivory themes, color-coded Develop tools, a cleaner Phases strip, and stable sliders.
+- Review the original and edited image or compare two photos with linked zoom and pan.
+- Settings brings project management, appearance, shortcuts, export defaults and update controls together.
+- Lith Studio includes RAW controls, batch sync, reusable custom looks, per-photo snapshots and a persistent export queue.
+
+Existing Windows installs offer the update in app. Unsigned Mac builds offer a notification with download links for manual replacement. Lith Studio reads the existing Classic library and saves Studio edits separately. Use **Settings → Appearance → Open Classic editor** for existing edits that rely on Classic-only controls or rendering.
+
+---
+
 # Lith 0.22.1
 
 **[Download Windows](https://github.com/skarn03/lith/releases/latest/download/Lith-Windows.exe)** · **[Download Mac (Apple Silicon)](https://github.com/skarn03/lith/releases/latest/download/Lith-Mac-AppleSilicon.dmg)** · **[Download Mac (Intel)](https://github.com/skarn03/lith/releases/latest/download/Lith-Mac-Intel.dmg)**

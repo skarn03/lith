@@ -25,6 +25,29 @@ jobs:
           node-version: '24'
           cache: npm
       - run: npm ci
+      - name: Build Rust editor
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path native/Cargo.toml --release --locked
+          mkdir -p "$RUNNER_TEMP/native-editor"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cargo build --manifest-path native/Cargo.toml --release --locked
+            cp native/target/release/lith-native.exe "$RUNNER_TEMP/native-editor/"
+          else
+            rustup target add aarch64-apple-darwin x86_64-apple-darwin
+            for target in aarch64-apple-darwin x86_64-apple-darwin; do
+              cargo build --manifest-path native/Cargo.toml --release --locked --target "$target"
+            done
+            lipo -create native/target/{aarch64-apple-darwin,x86_64-apple-darwin}/release/lith-native -output "$RUNNER_TEMP/native-editor/lith-native"
+            chmod +x "$RUNNER_TEMP/native-editor/lith-native"
+            codesign --force --sign - "$RUNNER_TEMP/native-editor/lith-native"
+          fi
+          mkdir "$RUNNER_TEMP/native-editor/raw-runtime"
+          cp -R node_modules/{libraw-wasm,pngjs} "$RUNNER_TEMP/native-editor/raw-runtime/"
+          bundle="$RUNNER_TEMP/native-editor"
+          if [[ "$RUNNER_OS" == Windows ]]; then bundle="$(cygpath -w "$bundle")"; fi
+          printf 'LITH_NATIVE_BUNDLE=%s\n' "$bundle" >> "$GITHUB_ENV"
       - name: Include both Mac image decoder architectures
         if: runner.os == 'macOS'
         run: npm install --no-save --force @img/sharp-darwin-arm64@0.35.4 @img/sharp-darwin-x64@0.35.4 @img/sharp-libvips-darwin-arm64@1.3.3 @img/sharp-libvips-darwin-x64@1.3.3
@@ -35,6 +58,8 @@ jobs:
         run: npm run ${{ matrix.command }}
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      - name: Verify the installed editor and bundled RAW decoder
+        run: node installed-smoke.cjs
       - name: Verify Mac bundles and disk images
         if: runner.os == 'macOS'
         shell: bash
@@ -45,7 +70,7 @@ jobs:
             codesign --display --verbose=2 "$app"
           done
           for image in dist/*.dmg; do hdiutil verify "$image"; done
-          if [ "$GITHUB_REF" != "refs/tags/v0.22.0" ]; then node packaged-smoke.cjs; fi
+          node packaged-smoke.cjs
       - name: Diagnose previous Apple Silicon bundle
         continue-on-error: true
         if: runner.os == 'macOS'
@@ -88,8 +113,12 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           version="${RELEASE_TAG#v}"
+          test "$(node -p "require('./package.json').version")" = "$version"
+          test -s release-files/latest.yml
+          grep -Fx "version: $version" release-files/latest.yml
           cp "release-files/Lith-${version}-win-x64.exe" release-files/Lith-Windows.exe
           cp "release-files/Lith-${version}-mac-arm64-unsigned.dmg" release-files/Lith-Mac-AppleSilicon.dmg
           cp "release-files/Lith-${version}-mac-x64-unsigned.dmg" release-files/Lith-Mac-Intel.dmg
           (cd release-files && sha256sum *.exe *.dmg *.zip > SHA256SUMS.txt)
-          gh release create "$RELEASE_TAG" --title "Lith $RELEASE_TAG" --notes-file RELEASE-NOTES.md release-files/*
+          awk '/^---$/ {exit} {print}' RELEASE-NOTES.md > current-release.md
+          gh release create "$RELEASE_TAG" --verify-tag --latest --title "Lith $RELEASE_TAG" --notes-file current-release.md release-files/*

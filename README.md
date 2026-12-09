@@ -4,7 +4,7 @@
 | --- | --- | --- |
 | **[Download for Windows](https://github.com/skarn03/lith/releases/latest/download/Lith-Windows.exe)** | **[Download for Apple Silicon](https://github.com/skarn03/lith/releases/latest/download/Lith-Mac-AppleSilicon.dmg)** | **[Download for Intel Mac](https://github.com/skarn03/lith/releases/latest/download/Lith-Mac-Intel.dmg)** |
 
-These links always download the latest release. [All downloads & release notes](https://github.com/skarn03/lith/releases/latest).
+These links always download the latest release. Starting in 0.23.0 the installer opens the redesigned Rust editor with side-by-side Review. **Settings → Appearance → Open Classic editor** opens the original editor. Lith Studio reads the existing Classic library and saves its edits separately. [All downloads & release notes](https://github.com/skarn03/lith/releases/latest).
 
 Windows includes in-app updates. Mac builds are experimental, ad-hoc signed and not Apple-notarized, with automatic release notifications and manual installation; macOS may block them. Windows has no publisher certificate and may show SmartScreen warnings. See [installation troubleshooting](INSTALLATION.md). Mac bundle/DMG integrity and native app launch are checked in CI; this does not guarantee Gatekeeper approval on downloaded copies.
 

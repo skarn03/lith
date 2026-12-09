@@ -5,7 +5,7 @@ const {_electron}=require('playwright'),fs=require('node:fs/promises'),path=requ
  const executable=process.argv[2]||path.resolve('dist',process.arch==='arm64'?'mac-arm64':'mac','Lith.app/Contents/MacOS/Lith');
  let app;
  try{
-  app=await _electron.launch({executablePath:executable,args:[],env:{...process.env,LUMA_DATA_DIR:data},timeout:60000});
+  app=await _electron.launch({executablePath:executable,args:['--classic'],env:{...process.env,LUMA_DATA_DIR:data},timeout:60000});
   const page=await app.firstWindow(),errors=[];page.on('pageerror',e=>errors.push(e.message));
   await page.waitForFunction(()=>window.precisionUI&&catalog.projects?.length);
   assert.equal(await app.evaluate(({app})=>app.getVersion()),require('./package.json').version);

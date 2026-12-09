@@ -16,7 +16,12 @@ let win; let catalog={photos:[],selected:null}; let queue=Promise.resolve();
 app.on('second-instance',()=>{if(win){if(win.isMinimized())win.restore();win.focus();}});
 const persist=()=>{const snapshot=JSON.stringify(catalog); queue=queue.catch(()=>{}).then(async()=>{await fs.writeFile(path.join(root,'catalog.tmp'),snapshot);await fs.rename(path.join(root,'catalog.tmp'),path.join(root,'catalog.json'));});return queue;};
 async function ingest(paths){const project=Projects.project(catalog,catalog.activeProjectId);const added=[];const errors=[];for(const source of paths){try{const ext=path.extname(source).toLowerCase();if(!Formats.all.includes(ext))throw Error('Use a supported camera RAW, JPEG, PNG, or WebP file');const stat=await fs.stat(source);if(stat.size>150*1024*1024)throw Error('File exceeds 150 MB');const id=crypto.randomUUID();await fs.copyFile(source,path.join(root,'originals',id+ext));const p={id,projectId:project.id,name:path.basename(source),ext,size:stat.size,settings:{precision:"float32"},favorite:false};catalog.photos.push(p);added.push(p);}catch(e){errors.push(path.basename(source)+': '+e.message);}}if(added.length){project.selected=added[added.length-1].id;if(catalog.activeProjectId===project.id)catalog.selected=project.selected;}await persist();return {catalog,errors};}
-app.whenReady().then(async()=>{if(!ownsLibrary)return;await fs.mkdir(path.join(root,'originals'),{recursive:true});try{catalog=JSON.parse(await fs.readFile(path.join(root,'catalog.json'),'utf8'));}catch(e){if(e.code!=='ENOENT'){await dialog.showMessageBox({type:'error',message:'The photo library could not be read.',detail:'Your files have been preserved. '+e.message});app.quit();return;}}
+app.whenReady().then(async()=>{if(!ownsLibrary)return;
+if(app.isPackaged&&!process.argv.includes('--classic')){
+ try{if(await require('./installed-studio.cjs').start(root))return;}
+ catch(error){console.error('Could not start Lith Studio:',error);}
+}
+await fs.mkdir(path.join(root,'originals'),{recursive:true});try{catalog=JSON.parse(await fs.readFile(path.join(root,'catalog.json'),'utf8'));}catch(e){if(e.code!=='ENOENT'){await dialog.showMessageBox({type:'error',message:'The photo library could not be read.',detail:'Your files have been preserved. '+e.message});app.quit();return;}}
 Projects.normalize(catalog);await persist();
 require('./batch-service.cjs').setup({ipcMain,getCatalog:()=>catalog,persist,root,chooseExportFolder});
 require('./queue-storage.cjs').setup({ipcMain,root});
@@ -50,6 +55,15 @@ ipcMain.handle('export',async(_,data)=>{if(!['png','jpeg','webp'].includes(data.
 win=new BrowserWindow({width:1480,height:960,minWidth:1000,minHeight:720,backgroundColor:'#292929',title:'Lith — Photo Studio',autoHideMenuBar:true,webPreferences:{preload:path.join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true}});
 require('./second-display.cjs').setupSecondDisplay(win);
 const lifecycle=require('./app-lifecycle.cjs').setup({win,app,dialog,saveMain:()=>queue});
-win.webContents.setWindowOpenHandler(()=>({action:'deny'}));win.webContents.on('will-navigate',e=>e.preventDefault());require('./updater.cjs').setupUpdates(win,async()=>{await win.webContents.executeJavaScript("typeof flush === 'function' ? flush() : Promise.resolve()");await win.webContents.executeJavaScript('window.exportQueue?.persist ? exportQueue.persist() : Promise.resolve()');await queue;lifecycle.approve();});await win.loadFile(path.join(__dirname,'index.html'));
+win.webContents.setWindowOpenHandler(()=>({action:'deny'}));win.webContents.on('will-navigate',e=>e.preventDefault());
+const prepareRestart=async()=>{await win.webContents.executeJavaScript("typeof flush === 'function' ? flush() : Promise.resolve()");await win.webContents.executeJavaScript('window.exportQueue?.persist ? exportQueue.persist() : Promise.resolve()');await queue;lifecycle.approve();};
+if(app.isPackaged){
+ const {Menu}=require('electron');
+ Menu.setApplicationMenu(Menu.buildFromTemplate([{label:'Lith',submenu:[
+  {label:'Open redesigned Lith',click:async()=>{try{await prepareRestart();app.relaunch({args:process.argv.slice(1).filter(arg=>arg!=='--classic')});app.quit();}catch(error){dialog.showErrorBox('Could not save edits',error.message);}}},
+  {role:'quit'},
+ ]},{role:'editMenu'}]));
+}
+require('./updater.cjs').setupUpdates(win,prepareRestart);await win.loadFile(path.join(__dirname,'index.html'));
 });
 app.on('window-all-closed',()=>app.quit());
