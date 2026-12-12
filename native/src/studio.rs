@@ -87,6 +87,7 @@ fn sync_sections(target: &mut Phase, source: &Phase, checked: [bool; 5]) {
         a.tint = b.tint;
         a.saturation = b.saturation;
         a.vibrance = b.vibrance;
+        a.color_tools = b.color_tools;
     }
     if checked[1] {
         a.effects = b.effects;
@@ -262,6 +263,7 @@ pub struct Studio {
     preview_ms: Option<u128>,
     maximum_preview: bool,
     effect_category: usize,
+    color_panel: crate::color_tools::Panel,
     place_effect: Option<bool>,
     mask_index: usize,
     sub_mask: Option<usize>,
@@ -434,6 +436,7 @@ impl Studio {
             preview_ms: None,
             maximum_preview: true,
             effect_category: 0,
+            color_panel: Default::default(),
             place_effect: None,
             mask_index: 0,
             sub_mask: None,
@@ -1599,10 +1602,18 @@ impl Studio {
                         });
                     }
                     1 => {
-                        slider(ui, "Temperature", &mut g.temperature, -100.0, 100.0);
-                        slider(ui, "Tint", &mut g.tint, -100.0, 100.0);
-                        slider(ui, "Saturation", &mut g.saturation, -100.0, 100.0);
-                        slider(ui, "Vibrance", &mut g.vibrance, -100.0, 100.0);
+                        use crate::color_tools::{self, Panel};
+                        self.color_panel.tabs(ui, "Basic");
+                        match self.color_panel {
+                            Panel::Basic => {
+                                slider(ui, "Temperature", &mut g.temperature, -100.0, 100.0);
+                                slider(ui, "Tint", &mut g.tint, -100.0, 100.0);
+                                slider(ui, "Saturation", &mut g.saturation, -100.0, 100.0);
+                                slider(ui, "Vibrance", &mut g.vibrance, -100.0, 100.0);
+                            }
+                            Panel::Grading => color_tools::grading_panel(ui, &mut g.color_tools),
+                            Panel::Mixer => color_tools::mixer_panel(ui, &mut g.color_tools),
+                        }
                     }
                     2 => {
                         slider(ui, "Sharpen", &mut g.sharpen, 0.0, 100.0);

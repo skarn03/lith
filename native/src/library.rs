@@ -151,6 +151,9 @@ pub fn catalog(folder: &Path, builtin: &[LookLayer]) -> engine::anyhow_result::R
     }
     let mut photos = Vec::new();
     for photo in items {
+        if string(photo, "kind") == Some("video") {
+            continue;
+        }
         let Some(id) = string(photo, "id") else {
             continue;
         };
@@ -213,6 +216,7 @@ pub fn catalog(folder: &Path, builtin: &[LookLayer]) -> engine::anyhow_result::R
 
 fn grade(value: &Value) -> Grade {
     let mut grade: Grade = serde_json::from_value(value.clone()).unwrap_or_default();
+    grade.color_tools.import_classic(value);
     let offsets = [
         "curveBlack",
         "curveShadow",

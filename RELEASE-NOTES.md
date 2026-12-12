@@ -1,3 +1,16 @@
+# Lith 0.23.1
+
+**[Download Windows](https://github.com/skarn03/lith/releases/latest/download/Lith-Windows.exe)** · **[Download Mac (Apple Silicon)](https://github.com/skarn03/lith/releases/latest/download/Lith-Mac-AppleSilicon.dmg)** · **[Download Mac (Intel)](https://github.com/skarn03/lith/releases/latest/download/Lith-Mac-Intel.dmg)**
+
+- **Grading** under Develop → Color brings back color wheels for shadows, midtones, highlights, and global color, with luminance, balance, and overlap controls.
+- **HSL Mixer** gives each of eight color bands its own hue, saturation, and luminance controls.
+- Both tools work in live previews and exports, save with your Phase, and can be shared through custom looks or Color batch sync.
+- Lith opens directly into its photo workspace.
+
+Windows installs receive the update in-app. Mac builds offer a release notification with downloads for manual replacement.
+
+---
+
 # Lith 0.23.0
 
 **[Download Windows](https://github.com/skarn03/lith/releases/latest/download/Lith-Windows.exe)** · **[Download Mac (Apple Silicon)](https://github.com/skarn03/lith/releases/latest/download/Lith-Mac-AppleSilicon.dmg)** · **[Download Mac (Intel)](https://github.com/skarn03/lith/releases/latest/download/Lith-Mac-Intel.dmg)**

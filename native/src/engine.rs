@@ -14,6 +14,7 @@ pub struct Grade {
     pub tint: f32,
     pub saturation: f32,
     pub vibrance: f32,
+    pub color_tools: crate::color_tools::Color,
     pub fade: f32,
     pub grain: f32,
     pub vignette: f32,
@@ -129,7 +130,7 @@ fn lum(p: Pixel) -> f32 {
     0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]
 }
 
-fn tone(mut p: Pixel, g: Grade, exposure: f32) -> Pixel {
+fn tone(mut p: Pixel, g: &Grade, exposure: f32) -> Pixel {
     let y = lum(p).clamp(0.0, 1.0);
     let t = 0.0042 * (g.shadows * (1.0 - y).powi(2) + g.highlights * y * y);
     for (channel, offset) in p[..3].iter_mut().zip([
@@ -172,6 +173,8 @@ fn tone(mut p: Pixel, g: Grade, exposure: f32) -> Pixel {
             *channel += (offset[index] * (1.0 - fraction) + offset[index + 1] * fraction) * 0.01;
         }
     }
+    let color = g.color_tools.grade(g.color_tools.mix([p[0], p[1], p[2]]));
+    p[..3].copy_from_slice(&color);
     p
 }
 
@@ -228,7 +231,7 @@ fn apply(
     if !spatial(grade) {
         pixels
             .par_iter_mut()
-            .for_each(|p| *p = blend(*p, tone(*p, grade, exposure), amount));
+            .for_each(|p| *p = blend(*p, tone(*p, &grade, exposure), amount));
         return;
     }
     let mut temporary = PreviewScratch::default();
@@ -251,7 +254,7 @@ fn apply(
     if cache.key != Some(key) || cache.tones.len() != pixels.len() {
         pixels
             .par_iter()
-            .map(|p| tone(*p, grade, exposure))
+            .map(|p| tone(*p, &grade, exposure))
             .collect_into_vec(&mut cache.tones);
         cache.key = Some(key);
         cache.far.clear();
@@ -553,7 +556,7 @@ fn apply_phases(
                 };
                 let weight = mask.weight(point, *p, width as f32 / height as f32);
                 if weight > 0.0 {
-                    *p = blend(*p, tone(*p, mask.adjustments, exposure), weight);
+                    *p = blend(*p, tone(*p, &mask.adjustments, exposure), weight);
                 }
             });
         }

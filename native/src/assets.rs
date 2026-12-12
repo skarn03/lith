@@ -65,12 +65,16 @@ pub fn looks() -> Vec<LookLayer> {
         .trim()
         .trim_start_matches("window.extraLooks=")
         .trim_end_matches(';');
-    if let Ok(rows) = serde_json::from_str::<Vec<(String, String, crate::engine::Grade)>>(raw) {
-        looks.extend(rows.into_iter().map(|(name, _, grade)| LookLayer {
-            name,
-            grade,
-            amount: 100.0,
-            phases: vec![],
+    if let Ok(rows) = serde_json::from_str::<Vec<(String, String, Value)>>(raw) {
+        looks.extend(rows.into_iter().filter_map(|(name, _, value)| {
+            let mut grade: crate::engine::Grade = serde_json::from_value(value.clone()).ok()?;
+            grade.color_tools.import_classic(&value);
+            Some(LookLayer {
+                name,
+                grade,
+                amount: 100.0,
+                phases: vec![],
+            })
         }));
     }
     looks
