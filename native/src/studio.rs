@@ -1971,6 +1971,9 @@ impl Studio {
                 ui.ctx().request_repaint();
             }
         });
+        if pinned {
+            self.look_preview_controls(ui, a);
+        }
         let h = ui.available_height().max(30.0);
         let background = ui.visuals().extreme_bg_color;
         let ctx = ui.ctx().clone();
@@ -2409,6 +2412,10 @@ impl Studio {
             }
             if response.on_hover_text(&look.name).clicked() {
                 self.audition = (!active).then(|| look.clone());
+                if self.audition.is_some() {
+                    self.before = false;
+                    self.history_preview = None;
+                }
                 self.refine_at = Some(Instant::now() + Duration::from_millis(115));
             }
         }
@@ -3658,21 +3665,7 @@ impl Studio {
                 }
             });
         }
-        if let Some(look) = self.audition.clone() {
-            ui.horizontal(|ui| {
-                ui.label(format!("Preview · {}", look.name));
-                if crate::theme::primary(ui, "Apply look").clicked() {
-                    let recipe = &mut self.photos[index].recipe;
-                    let old = recipe.clone();
-                    recipe.phases[self.phase].looks.push(look);
-                    self.audition = None;
-                    self.edit(old, ui.ctx());
-                }
-                if ui.button("Cancel").clicked() {
-                    self.audition = None;
-                }
-            });
-        }
+        self.look_preview_controls(ui, index);
         let (area, response) =
             ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
         let cropping = self.tab == 4
@@ -3785,6 +3778,45 @@ impl Studio {
                 ui.ctx()
                     .request_repaint_after(delay.saturating_sub(self.preview_at.elapsed()));
             }
+        }
+    }
+
+    fn look_preview_controls(&mut self, ui: &mut egui::Ui, index: usize) {
+        let Some(look) = &mut self.audition else {
+            return;
+        };
+        let (apply, cancel) = ui
+            .horizontal_wrapped(|ui| {
+                ui.label(format!("Preview · {}", look.name));
+                let label = ui.label("Strength");
+                let strength = ui
+                    .add(
+                        egui::Slider::new(&mut look.amount, 0.0..=100.0)
+                            .step_by(1.0)
+                            .suffix("%"),
+                    )
+                    .labelled_by(label.id)
+                    .on_hover_text("Preview the look at this strength before applying");
+                if strength.changed() {
+                    self.before = false;
+                    self.history_preview = None;
+                    self.refine_at = Some(Instant::now() + Duration::from_millis(140));
+                }
+                let apply = crate::theme::primary(ui, "Apply look").clicked();
+                let cancel = ui.button("Cancel").clicked();
+                (apply, cancel)
+            })
+            .inner;
+        if apply {
+            let recipe = &mut self.photos[index].recipe;
+            let old = recipe.clone();
+            recipe.phases[self.phase]
+                .looks
+                .push(self.audition.take().unwrap());
+            self.before = false;
+            self.edit(old, ui.ctx());
+        } else if cancel {
+            self.audition = None;
         }
     }
 
