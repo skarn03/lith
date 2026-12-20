@@ -2,6 +2,7 @@ use image::{DynamicImage, ImageDecoder, ImageReader, RgbaImage};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -81,6 +82,7 @@ pub struct Recipe {
     pub rotation: u8,
     pub flip: bool,
     pub ratio: f32,
+    pub crop: Option<Crop>,
     pub border: f32,
     pub exposure_blend: crate::develop_effects::ExposureBlend,
 }
@@ -93,9 +95,64 @@ impl Default for Recipe {
             rotation: 0,
             flip: false,
             ratio: 0.0,
+            crop: None,
             border: 0.0,
             exposure_blend: Default::default(),
         }
+    }
+}
+
+/// Normalized coordinates in the rotated and flipped photo, before adding the border.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Crop {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+impl Crop {
+    pub const FULL: Self = Self {
+        left: 0.,
+        top: 0.,
+        right: 1.,
+        bottom: 1.,
+    };
+
+    fn pixels(self, width: u32, height: u32) -> (u32, u32, u32, u32) {
+        let edge = |value: f32, size: u32| (value * size as f32).round() as u32;
+        let left = edge(self.left, width).min(width - 1);
+        let top = edge(self.top, height).min(height - 1);
+        let right = edge(self.right, width).clamp(left + 1, width);
+        let bottom = edge(self.bottom, height).clamp(top + 1, height);
+        (left, top, right - left, bottom - top)
+    }
+
+    pub fn rotated(self) -> Self {
+        Self {
+            left: 1. - self.bottom,
+            top: self.left,
+            right: 1. - self.top,
+            bottom: self.right,
+        }
+    }
+
+    pub fn flipped(self) -> Self {
+        Self {
+            left: 1. - self.right,
+            right: 1. - self.left,
+            ..self
+        }
+    }
+}
+
+impl Recipe {
+    pub fn has_frame(&self) -> bool {
+        self.rotation % 4 != 0
+            || self.flip
+            || self.ratio > 0.
+            || self.crop.is_some()
+            || self.border > 0.
     }
 }
 
@@ -125,6 +182,7 @@ pub mod anyhow_result {
 }
 
 type Pixel = [f32; 4];
+const PIXEL_CHUNK: usize = 16_384;
 
 fn lum(p: Pixel) -> f32 {
     0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]
@@ -222,6 +280,7 @@ fn apply(
     grade: Grade,
     amount: f32,
     mut scratch: Option<&mut PreviewScratch>,
+    stale: &(impl Fn() -> bool + Sync),
 ) {
     if grade == Grade::default() || amount == 0.0 {
         return;
@@ -229,9 +288,13 @@ fn apply(
     let exposure = grade.exposure.exp2();
     let amount = (amount * 0.01).clamp(0.0, 1.0);
     if !spatial(grade) {
-        pixels
-            .par_iter_mut()
-            .for_each(|p| *p = blend(*p, tone(*p, &grade, exposure), amount));
+        pixels.par_chunks_mut(PIXEL_CHUNK).for_each(|chunk| {
+            if !stale() {
+                for p in chunk {
+                    *p = blend(*p, tone(*p, &grade, exposure), amount);
+                }
+            }
+        });
         return;
     }
     let mut temporary = PreviewScratch::default();
@@ -252,12 +315,26 @@ fn apply(
     };
     let e = grade.effects;
     if cache.key != Some(key) || cache.tones.len() != pixels.len() {
-        pixels
-            .par_iter()
-            .map(|p| tone(*p, &grade, exposure))
-            .collect_into_vec(&mut cache.tones);
-        cache.key = Some(key);
+        cache.key = None;
         cache.far.clear();
+        cache.tones.resize(pixels.len(), [0.0; 4]);
+        let aborted = AtomicBool::new(false);
+        pixels
+            .par_chunks(PIXEL_CHUNK)
+            .zip(cache.tones.par_chunks_mut(PIXEL_CHUNK))
+            .for_each(|(input, output)| {
+                if stale() {
+                    aborted.store(true, Ordering::Relaxed);
+                    return;
+                }
+                for (p, result) in input.iter().zip(output) {
+                    *result = tone(*p, &grade, exposure);
+                }
+            });
+        if aborted.load(Ordering::Relaxed) || stale() {
+            return;
+        }
+        cache.key = Some(key);
     }
     let toned = &cache.tones;
     let large_radius = ((width.max(height) as f32 / 160.0)
@@ -278,120 +355,156 @@ fn apply(
         cache.radius = large_radius;
     }
     if soft && cache.far.is_empty() && toned.len() <= 4_500_000 {
-        (0..toned.len())
-            .into_par_iter()
-            .map(|i| average(toned, width, height, i, large_radius))
-            .collect_into_vec(&mut cache.far);
+        let aborted = AtomicBool::new(false);
+        cache.far.resize(toned.len(), [0.0; 4]);
+        cache
+            .far
+            .par_chunks_mut(PIXEL_CHUNK)
+            .enumerate()
+            .for_each(|(block, output)| {
+                if stale() {
+                    aborted.store(true, Ordering::Relaxed);
+                    return;
+                }
+                for (offset, result) in output.iter_mut().enumerate() {
+                    *result = average(
+                        toned,
+                        width,
+                        height,
+                        block * PIXEL_CHUNK + offset,
+                        large_radius,
+                    );
+                }
+            });
+        if aborted.load(Ordering::Relaxed) || stale() {
+            cache.far.clear();
+            return;
+        }
     }
     let far_cache = &cache.far;
     let has_creative = [e.shutter, e.fisheye, e.flare, e.leak, e.bokeh, e.relight]
         .into_iter()
         .any(|v| v != 0.0);
-    pixels.par_iter_mut().enumerate().for_each(|(i, original)| {
-        let (x, y) = (i % width, i / width);
-        let mut p = toned[i];
-        let detail = grade.sharpen * 0.008 + grade.texture * 0.005;
-        let near = if detail != 0.0 {
-            average(toned, width, height, i, 1)
-        } else {
-            p
-        };
-        let far = if soft {
-            far_cache
-                .get(i)
-                .copied()
-                .unwrap_or_else(|| average(toned, width, height, i, large_radius))
-        } else {
-            p
-        };
-        let brightness = lum(far);
-        let gate = if e.bloom_gate == 0.0 {
-            0.55
-        } else {
-            e.bloom_gate * 0.01
-        };
-        let excess = (brightness - gate).max(0.0);
-        let bright = excess * (excess / (0.03 + e.bloom_softness * 0.004)).clamp(0.0, 1.0);
-        let gate = if grade.halation_threshold > 0.0 {
-            grade.halation_threshold.clamp(1.0, 100.0) / 100.0
-        } else {
-            0.55
-        };
-        let wide = if grade.halation != 0.0 && e.halation_spread > 0.0 {
-            lum(average(
-                toned,
-                width,
-                height,
-                i,
-                large_radius + (e.halation_spread * large_radius as f32 * 0.02) as usize,
-            ))
-        } else {
-            brightness
-        };
-        let halation = ((brightness - gate).max(0.0) + (wide - gate).max(0.0)) * 0.5;
-        let displaced = if grade.prism != 0.0 {
-            let (s, c) = e.prism_angle.to_radians().sin_cos();
-            offset(
-                toned,
-                width,
-                height,
-                x,
-                y,
-                c,
-                s,
-                large_radius as f32 * (1.0 + e.prism_distance * 0.04),
-            )
-        } else {
-            p
-        };
-        let original_luma = lum(p);
-        let dx = (x as f32 / width as f32 - 0.5) * 2.0;
-        let dy = (y as f32 / height as f32 - 0.5) * 2.0;
-        let vignette = 1.0
-            - (dx * dx + dy * dy)
-                .min(1.0)
-                .powf((2.0 - e.vignette_feather * 0.015).clamp(0.5, 2.0))
-                * grade.vignette
-                * 0.006;
-        let grain_unit = (1.0 + e.grain_size * width.max(height) as f32 / 120_000.0).max(1.0);
-        let seed = ((x as f32 / grain_unit) as u32).wrapping_mul(374761393)
-            ^ ((y as f32 / grain_unit) as u32).wrapping_mul(668265263);
-        let noise = (((seed ^ (seed >> 13)).wrapping_mul(1274126177) >> 16) as f32 / 65535.0 - 0.5)
-            * grade.grain
-            * (0.001 + e.grain_roughness * 0.000007);
-        let mist = if grade.diffusion != 0.0 && e.mist_radius > 0.0 {
-            average(
-                toned,
-                width,
-                height,
-                i,
-                (large_radius as f32 * e.mist_radius / 40.0)
-                    .round()
-                    .max(1.0) as usize,
-            )
-        } else {
-            far
-        };
-        for c in 0..3 {
-            p[c] += ((far[c] - brightness) - (p[c] - original_luma)) * grade.color_bleed * 0.006;
-            p[c] += (displaced[c] - p[c]) * grade.prism * [0.004, 0.002, 0.006][c];
-            p[c] += (p[c] - near[c]) * detail + (p[c] - far[c]) * grade.clarity * 0.006;
-            p[c] += (mist[c] - p[c]) * grade.diffusion * 0.004
-                + if e.mist_mode == 0 {
-                    (lum(mist) - 0.4).max(0.0) * grade.diffusion * 0.0015
+    let detail = grade.sharpen * 0.008 + grade.texture * 0.005;
+    let grain_unit = (1.0 + e.grain_size * width.max(height) as f32 / 120_000.0).max(1.0);
+    let vignette_power = (2.0 - e.vignette_feather * 0.015).clamp(0.5, 2.0);
+    pixels
+        .par_chunks_mut(PIXEL_CHUNK)
+        .enumerate()
+        .for_each(|(block, chunk)| {
+            if stale() {
+                return;
+            }
+            for (offset_in_chunk, original) in chunk.iter_mut().enumerate() {
+                let i = block * PIXEL_CHUNK + offset_in_chunk;
+                let (x, y) = (i % width, i / width);
+                let mut p = toned[i];
+                let near = if detail != 0.0 {
+                    average(toned, width, height, i, 1)
                 } else {
-                    0.0
+                    p
                 };
-            p[c] = p[c] * vignette
-                + bright * grade.glow * 0.007
-                + halation * grade.halation * [0.009, 0.003, 0.001][c]
-                + noise;
-        }
-        if has_creative {
-            creative(&mut p, toned, width, height, x, y, dx, dy, e);
-        }
-        *original = blend(*original, p, amount);
-    });
+                let far = if soft {
+                    far_cache
+                        .get(i)
+                        .copied()
+                        .unwrap_or_else(|| average(toned, width, height, i, large_radius))
+                } else {
+                    p
+                };
+                let brightness = lum(far);
+                let gate = if e.bloom_gate == 0.0 {
+                    0.55
+                } else {
+                    e.bloom_gate * 0.01
+                };
+                let excess = (brightness - gate).max(0.0);
+                let bright = excess * (excess / (0.03 + e.bloom_softness * 0.004)).clamp(0.0, 1.0);
+                let gate = if grade.halation_threshold > 0.0 {
+                    grade.halation_threshold.clamp(1.0, 100.0) / 100.0
+                } else {
+                    0.55
+                };
+                let wide = if grade.halation != 0.0 && e.halation_spread > 0.0 {
+                    lum(average(
+                        toned,
+                        width,
+                        height,
+                        i,
+                        large_radius + (e.halation_spread * large_radius as f32 * 0.02) as usize,
+                    ))
+                } else {
+                    brightness
+                };
+                let halation = ((brightness - gate).max(0.0) + (wide - gate).max(0.0)) * 0.5;
+                let displaced = if grade.prism != 0.0 {
+                    let (s, c) = e.prism_angle.to_radians().sin_cos();
+                    offset(
+                        toned,
+                        width,
+                        height,
+                        x,
+                        y,
+                        c,
+                        s,
+                        large_radius as f32 * (1.0 + e.prism_distance * 0.04),
+                    )
+                } else {
+                    p
+                };
+                let original_luma = lum(p);
+                let dx = (x as f32 / width as f32 - 0.5) * 2.0;
+                let dy = (y as f32 / height as f32 - 0.5) * 2.0;
+                let vignette = if grade.vignette == 0.0 {
+                    1.0
+                } else {
+                    1.0 - (dx * dx + dy * dy).min(1.0).powf(vignette_power) * grade.vignette * 0.006
+                };
+                let noise = if grade.grain == 0.0 {
+                    0.0
+                } else {
+                    let seed = ((x as f32 / grain_unit) as u32).wrapping_mul(374761393)
+                        ^ ((y as f32 / grain_unit) as u32).wrapping_mul(668265263);
+                    (((seed ^ (seed >> 13)).wrapping_mul(1274126177) >> 16) as f32 / 65535.0 - 0.5)
+                        * grade.grain
+                        * (0.001 + e.grain_roughness * 0.000007)
+                };
+                let mist = if grade.diffusion != 0.0 && e.mist_radius > 0.0 {
+                    average(
+                        toned,
+                        width,
+                        height,
+                        i,
+                        (large_radius as f32 * e.mist_radius / 40.0)
+                            .round()
+                            .max(1.0) as usize,
+                    )
+                } else {
+                    far
+                };
+                for c in 0..3 {
+                    p[c] += ((far[c] - brightness) - (p[c] - original_luma))
+                        * grade.color_bleed
+                        * 0.006;
+                    p[c] += (displaced[c] - p[c]) * grade.prism * [0.004, 0.002, 0.006][c];
+                    p[c] += (p[c] - near[c]) * detail + (p[c] - far[c]) * grade.clarity * 0.006;
+                    p[c] += (mist[c] - p[c]) * grade.diffusion * 0.004
+                        + if e.mist_mode == 0 {
+                            (lum(mist) - 0.4).max(0.0) * grade.diffusion * 0.0015
+                        } else {
+                            0.0
+                        };
+                    p[c] = p[c] * vignette
+                        + bright * grade.glow * 0.007
+                        + halation * grade.halation * [0.009, 0.003, 0.001][c]
+                        + noise;
+                }
+                if has_creative {
+                    creative(&mut p, toned, width, height, x, y, dx, dy, e);
+                }
+                *original = blend(*original, p, amount);
+            }
+        });
 }
 
 fn offset(
@@ -505,7 +618,7 @@ fn apply_phases(
     height: usize,
     phases: &[Phase],
     mut scratch: Option<&mut PreviewScratch>,
-    stale: &impl Fn() -> bool,
+    stale: &(impl Fn() -> bool + Sync),
 ) {
     for (index, phase) in phases
         .iter()
@@ -527,13 +640,22 @@ fn apply_phases(
             } else {
                 None
             },
+            stale,
         );
         for layer in phase.looks.iter().filter(|layer| layer.amount > 0.0) {
             if stale() {
                 return;
             }
             if layer.phases.is_empty() {
-                apply(pixels, width, height, layer.grade, layer.amount, None);
+                apply(
+                    pixels,
+                    width,
+                    height,
+                    layer.grade,
+                    layer.amount,
+                    None,
+                    stale,
+                );
             } else {
                 let original = (layer.amount < 100.0).then(|| pixels.to_vec());
                 apply_phases(pixels, width, height, &layer.phases, None, stale);
@@ -549,16 +671,24 @@ fn apply_phases(
                 return;
             }
             let exposure = mask.adjustments.exposure.exp2();
-            pixels.par_iter_mut().enumerate().for_each(|(i, p)| {
-                let point = crate::masking::Point {
-                    x: (i % width) as f32 / width as f32,
-                    y: (i / width) as f32 / height as f32,
-                };
-                let weight = mask.weight(point, *p, width as f32 / height as f32);
-                if weight > 0.0 {
-                    *p = blend(*p, tone(*p, &mask.adjustments, exposure), weight);
-                }
-            });
+            let Some(coverage) = crate::masking::Coverage::new(mask, width, height, stale) else {
+                return;
+            };
+            pixels
+                .par_chunks_mut(PIXEL_CHUNK)
+                .enumerate()
+                .for_each(|(block, chunk)| {
+                    if stale() {
+                        return;
+                    }
+                    for (offset, p) in chunk.iter_mut().enumerate() {
+                        let i = block * PIXEL_CHUNK + offset;
+                        let weight = coverage.weight(i, width, height, *p);
+                        if weight > 0.0 {
+                            *p = blend(*p, tone(*p, &mask.adjustments, exposure), weight);
+                        }
+                    }
+                });
         }
         mix_original(pixels, original, phase.mix);
     }
@@ -582,7 +712,7 @@ fn render_inner(
     recipe: &Recipe,
     before: bool,
     mut scratch: Option<&mut PreviewScratch>,
-    stale: &impl Fn() -> bool,
+    stale: &(impl Fn() -> bool + Sync),
 ) -> Option<DynamicImage> {
     if stale() {
         return None;
@@ -611,6 +741,8 @@ fn render_inner(
         {
             pixels.copy_from_slice(result);
         } else {
+            cache.key = None;
+            cache.far.clear();
             apply_phases(pixels, w, h, prefix, None, stale);
             if stale() {
                 return None;
@@ -621,8 +753,14 @@ fn render_inner(
             key.clear();
             key.extend_from_slice(prefix);
         }
-        apply_phases(pixels, w, h, last, None, stale);
+        apply_phases(pixels, w, h, last, Some(cache), stale);
     } else {
+        if let Some(cache) = scratch.as_deref_mut()
+            && cache.prefix.take().is_some()
+        {
+            cache.key = None;
+            cache.far.clear();
+        }
         apply_phases(pixels, w, h, &recipe.phases, scratch.as_deref_mut(), stale);
     }
     if stale() {
@@ -695,7 +833,10 @@ fn render_inner(
     if recipe.flip {
         output = output.fliph();
     }
-    if recipe.ratio > 0.0 {
+    if let Some(crop) = recipe.crop {
+        let (x, y, w, h) = crop.pixels(output.width(), output.height());
+        output = output.crop_imm(x, y, w, h);
+    } else if recipe.ratio > 0.0 {
         let w = output.width();
         let h = output.height();
         let cw = (h as f32 * recipe.ratio).round().clamp(1.0, w as f32) as u32;
@@ -721,9 +862,55 @@ pub fn preview(
     recipe: &Recipe,
     before: bool,
     scratch: &mut PreviewScratch,
-    stale: impl Fn() -> bool,
+    stale: impl Fn() -> bool + Sync,
 ) -> Option<RgbaImage> {
     render_inner(source, recipe, before, Some(scratch), &stale).map(DynamicImage::into_rgba8)
+}
+
+#[cfg(test)]
+mod crop_tests {
+    use super::*;
+
+    #[test]
+    fn free_crop_uses_the_oriented_image_for_preview_and_export() {
+        let source = DynamicImage::ImageRgba8(image::RgbaImage::from_fn(12, 8, |x, y| {
+            image::Rgba([x as u8 * 17, y as u8 * 30, 0, 255])
+        }));
+        let crop = Crop {
+            left: 0.25,
+            top: 0.25,
+            right: 0.75,
+            bottom: 1.0,
+        };
+        let recipe = Recipe {
+            rotation: 1,
+            flip: true,
+            crop: Some(crop),
+            ..Recipe::default()
+        };
+        let rendered = render(&source, &recipe, false).into_rgba8();
+        let expected = source.rotate90().fliph().crop_imm(2, 3, 4, 9).into_rgba8();
+        assert_eq!(rendered, expected);
+        assert_eq!(
+            preview(
+                &source,
+                &recipe,
+                false,
+                &mut PreviewScratch::default(),
+                || false
+            )
+            .unwrap(),
+            expected
+        );
+        let saved = serde_json::to_string(&recipe).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Recipe>(&saved).unwrap().crop,
+            Some(crop)
+        );
+        let legacy = serde_json::from_str::<Recipe>(r#"{"ratio":1.0}"#).unwrap();
+        let legacy_crop = render(&source, &legacy, false).into_rgba8();
+        assert_eq!(legacy_crop.dimensions(), (8, 8));
+    }
 }
 
 pub fn display(source: &DynamicImage, recipe: &Recipe, before: bool) -> RgbaImage {

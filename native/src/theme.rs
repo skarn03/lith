@@ -19,11 +19,12 @@ pub fn icon_tint(key: &str, dark: [u8; 3], light: bool) -> Color32 {
         return rgb(dark);
     }
     rgb(match key {
-        "light" | "star" => [139, 79, 16],
-        "color" => [155, 48, 91],
-        "effects" | "looks" => [102, 62, 158],
-        "frame" | "reset" => [151, 64, 39],
-        "nodes" | "power" | "photo" | "plus" => [30, 104, 79],
+        "light" | "star" | "curve" | "sample" => [139, 79, 16],
+        "color" | "overlay" | "trash" => [155, 48, 91],
+        "effects" | "looks" | "flip" | "radial" | "invert" | "prism" | "grain" | "bokeh"
+        | "double" => [102, 62, 158],
+        "frame" | "reset" | "rotate" | "erase" => [151, 64, 39],
+        "nodes" | "power" | "photo" | "plus" | "brush" | "mask" => [30, 104, 79],
         _ => [37, 85, 145],
     })
 }

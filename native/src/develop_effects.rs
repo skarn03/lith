@@ -1,5 +1,5 @@
 use crate::engine::Recipe;
-use eframe::egui::{self, RichText};
+use eframe::egui::{self, TextureHandle};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Serialize, Deserialize)]
@@ -58,6 +58,7 @@ pub(crate) fn panel(
     recipe: &mut Recipe,
     phase: usize,
     place: &mut Option<bool>,
+    icons: &std::collections::HashMap<&str, TextureHandle>,
 ) {
     ui.horizontal_wrapped(|ui| {
         for (i, label) in ["Optics", "Film", "Creative", "Blend", "Finish"]
@@ -73,7 +74,7 @@ pub(crate) fn panel(
     let s = crate::studio::slider;
     match *category {
         0 => {
-            card(ui, "Diffusion / mist", true, |ui| {
+            card(ui, icons, "effects", "Diffusion / mist", true, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     for (label, mode, amount, radius) in [
                         ("Black mist ¼", 1, 25., 25.),
@@ -95,13 +96,13 @@ pub(crate) fn panel(
                 egui::CollapsingHeader::new("Fine controls")
                     .show(ui, |ui| s(ui, "Mist radius", &mut e.mist_radius, 0., 100.));
             });
-            card(ui, "Bloom & threshold gate", false, |ui| {
+            card(ui, icons, "light", "Bloom & threshold gate", false, |ui| {
                 s(ui, "Bloom strength", &mut g.glow, 0., 100.);
                 s(ui, "Threshold (0 = auto)", &mut e.bloom_gate, 0., 100.);
                 s(ui, "Gate softness", &mut e.bloom_softness, 0., 100.);
                 s(ui, "Bloom radius", &mut g.glow_radius, 0., 100.);
             });
-            card(ui, "Layered halation", false, |ui| {
+            card(ui, icons, "effects", "Layered halation", false, |ui| {
                 s(ui, "Strength", &mut g.halation, 0., 100.);
                 s(
                     ui,
@@ -112,62 +113,69 @@ pub(crate) fn panel(
                 );
                 s(ui, "Wide spread", &mut e.halation_spread, 0., 100.);
             });
-            card(ui, "Anamorphic lens flare", false, |ui| {
+            card(ui, icons, "lens", "Anamorphic lens flare", false, |ui| {
                 s(ui, "Strength", &mut e.flare, 0., 100.);
                 s(ui, "Streak length", &mut e.flare_width, 0., 100.);
                 s(ui, "Streak height", &mut e.flare_height, 0., 100.);
                 s(ui, "Angle", &mut e.flare_angle, -180., 180.);
             });
-            card(ui, "Prism & glass", false, |ui| {
+            card(ui, icons, "prism", "Prism & glass", false, |ui| {
                 s(ui, "Strength", &mut g.prism, 0., 100.);
                 s(ui, "Distance", &mut e.prism_distance, 0., 100.);
                 s(ui, "Angle", &mut e.prism_angle, -180., 180.);
             });
         }
         1 => {
-            card(ui, "Dynamic matte shadows", true, |ui| {
+            card(ui, icons, "curve", "Dynamic matte shadows", true, |ui| {
                 s(ui, "Matte shadows", &mut g.matte, 0., 100.);
                 s(ui, "Fade", &mut g.fade, 0., 100.);
             });
-            card(ui, "Grain structure", false, |ui| {
+            card(ui, icons, "grain", "Grain structure", false, |ui| {
                 s(ui, "Grain", &mut g.grain, 0., 100.);
                 s(ui, "Size", &mut e.grain_size, 0., 100.);
                 s(ui, "Roughness", &mut e.grain_roughness, 0., 100.);
             });
         }
         2 => {
-            card(ui, "Shutter drag", true, |ui| {
+            card(ui, icons, "motion", "Shutter drag", true, |ui| {
                 s(ui, "Strength", &mut e.shutter, 0., 100.);
                 s(ui, "Length", &mut e.shutter_length, 0., 100.);
                 s(ui, "Angle", &mut e.shutter_angle, -180., 180.);
             });
-            card(ui, "Fisheye lens", false, |ui| {
+            card(ui, icons, "lens", "Fisheye lens", false, |ui| {
                 s(ui, "Distortion", &mut e.fisheye, -100., 100.)
             });
-            card(ui, "Color bleeding", false, |ui| {
+            card(ui, icons, "color", "Color bleeding", false, |ui| {
                 s(ui, "Strength", &mut g.color_bleed, 0., 100.)
             });
-            card(ui, "Darkroom light leaks", false, |ui| {
+            card(ui, icons, "light", "Darkroom light leaks", false, |ui| {
                 s(ui, "Strength", &mut e.leak, 0., 100.);
                 s(ui, "Spread", &mut e.leak_size, 0., 100.);
                 s(ui, "Angle", &mut e.leak_angle, -180., 180.);
             });
-            card(ui, "Bokeh painter", false, |ui| {
+            card(ui, icons, "bokeh", "Bokeh painter", false, |ui| {
                 if ui.button("Place on photo").clicked() {
                     *place = Some(true);
                 }
                 s(ui, "Strength", &mut e.bokeh, 0., 100.);
                 s(ui, "Size", &mut e.bokeh_size, 0., 100.);
             });
-            card(ui, "Artificial light placement", false, |ui| {
-                if ui.button("Place on photo").clicked() {
-                    *place = Some(false);
-                }
-                s(ui, "Strength", &mut e.relight, 0., 100.);
-                s(ui, "Size", &mut e.light_size, 0., 100.);
-            });
+            card(
+                ui,
+                icons,
+                "light",
+                "Artificial light placement",
+                false,
+                |ui| {
+                    if ui.button("Place on photo").clicked() {
+                        *place = Some(false);
+                    }
+                    s(ui, "Strength", &mut e.relight, 0., 100.);
+                    s(ui, "Size", &mut e.light_size, 0., 100.);
+                },
+            );
         }
-        3 => card(ui, "Double exposure", true, |ui| {
+        3 => card(ui, icons, "double", "Double exposure", true, |ui| {
             let b = &mut recipe.exposure_blend;
             if ui.button("Choose overlay photo…").clicked()
                 && let Some(path) = rfd::FileDialog::new()
@@ -195,14 +203,21 @@ pub(crate) fn panel(
                 *b = ExposureBlend::default();
             }
         }),
-        _ => card(ui, "Vignette", true, |ui| {
+        _ => card(ui, icons, "radial", "Vignette", true, |ui| {
             s(ui, "Strength", &mut g.vignette, 0., 100.);
             s(ui, "Feather", &mut e.vignette_feather, 0., 100.);
         }),
     }
 }
 
-fn card(ui: &mut egui::Ui, title: &str, open: bool, body: impl FnOnce(&mut egui::Ui)) {
+fn card(
+    ui: &mut egui::Ui,
+    icons: &std::collections::HashMap<&str, TextureHandle>,
+    key: &str,
+    title: &str,
+    open: bool,
+    body: impl FnOnce(&mut egui::Ui),
+) {
     egui::Frame::new()
         .fill(ui.visuals().faint_bg_color)
         .corner_radius(10)
@@ -210,11 +225,9 @@ fn card(ui: &mut egui::Ui, title: &str, open: bool, body: impl FnOnce(&mut egui:
         .stroke(ui.visuals().window_stroke)
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            egui::CollapsingHeader::new(RichText::new(title).strong())
-                .default_open(open)
-                .show(ui, |ui| {
-                    ui.add_space(4.0);
-                    body(ui);
-                });
+            crate::studio::develop_section(ui, icons, key, title, open, |ui| {
+                ui.add_space(4.0);
+                body(ui);
+            });
         });
 }

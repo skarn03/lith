@@ -41,6 +41,41 @@ pub struct Store {
     pub bindings: HashMap<String, String>,
     pub snapshots: HashMap<String, Vec<(String, Recipe)>>,
     pub custom_looks: Vec<LookLayer>,
+    pub history: HashMap<String, Vec<(u64, Recipe)>>,
+    pub exported: std::collections::HashSet<String>,
+    pub collections: Vec<SmartCollection>,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct SmartCollection {
+    pub name: String,
+    pub minimum_rating: u8,
+    pub edited: bool,
+    pub pending_export: bool,
+}
+
+impl Store {
+    pub fn record_edit(&mut self, key: &str, old: &Recipe, next: &Recipe) {
+        if old == next {
+            return;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let history = self.history.entry(key.to_owned()).or_default();
+        if history.is_empty() {
+            history.push((now, old.clone()));
+        }
+        if history.last().is_some_and(|(_, saved)| saved == next) {
+            return;
+        }
+        history.push((now, next.clone()));
+        if history.len() > 24 {
+            history.remove(0);
+        }
+    }
 }
 
 #[derive(Clone, serde::Deserialize, serde::Serialize)]

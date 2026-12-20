@@ -1,4 +1,8 @@
-use crate::{engine, library::Photo};
+use crate::{
+    engine,
+    library::Photo,
+    source_cache::{SourceCache, SourceKey},
+};
 use eframe::egui;
 use image::{DynamicImage, ImageFormat, RgbaImage, codecs::jpeg::JpegEncoder};
 use std::{
@@ -10,6 +14,52 @@ use std::{
         mpsc::{self, Receiver, Sender},
     },
 };
+
+pub fn match_exposure(
+    ctx: egui::Context,
+    sources: Arc<SourceCache>,
+    reference: Photo,
+    targets: Vec<Photo>,
+    send: Sender<Result<Vec<(Photo, f32)>, String>>,
+) {
+    std::thread::spawn(move || {
+        let meter = |photo: &Photo| -> engine::anyhow_result::Result<f32> {
+            let key = SourceKey::read(&photo.path, photo.recipe.raw)?;
+            let source = sources.get(&key, 384)?;
+            let pixels = engine::display(&source, &photo.recipe, false);
+            let mut samples: Vec<_> = pixels
+                .pixels()
+                .step_by(7)
+                .filter(|p| p[3] > 127)
+                .map(|p| {
+                    (0.2126 * f32::from(p[0]) + 0.7152 * f32::from(p[1]) + 0.0722 * f32::from(p[2]))
+                        / 255.0
+                })
+                .collect();
+            if samples.is_empty() {
+                return Err("The photo has no visible pixels".into());
+            }
+            samples.sort_unstable_by(f32::total_cmp);
+            let low = samples.len() / 10;
+            let middle = &samples[low..samples.len() - low];
+            Ok((middle.iter().sum::<f32>() / middle.len() as f32).max(0.03))
+        };
+        let result = meter(&reference)
+            .map_err(|e| format!("{}: {e}", reference.name))
+            .and_then(|level| {
+                targets
+                    .into_iter()
+                    .map(|photo| {
+                        let sample = meter(&photo).map_err(|e| format!("{}: {e}", photo.name))?;
+                        let ev = ((level / sample).log2() * 100.0).round() * 0.01;
+                        Ok((photo, ev.clamp(-2.0, 2.0)))
+                    })
+                    .collect()
+            });
+        let _ = send.send(result);
+        ctx.request_repaint();
+    });
+}
 
 #[derive(Default)]
 pub struct ExportTiming {
@@ -26,9 +76,11 @@ pub struct PreviewJob {
     pub recipe: engine::Recipe,
     pub edge: u32,
     pub before: bool,
+    pub quick_first: bool,
+    pub overlay: Option<crate::masking::Mask>,
 }
 
-pub type PreviewResult = (u64, std::time::Instant, Result<RgbaImage, String>);
+pub type PreviewResult = (u64, bool, Result<RgbaImage, String>);
 
 #[derive(Default)]
 struct Inbox {
@@ -39,17 +91,14 @@ struct Inbox {
 pub struct PreviewWorker(Arc<(Mutex<Inbox>, Condvar)>, Arc<AtomicU64>);
 
 impl PreviewWorker {
-    pub fn start(ctx: egui::Context) -> (Self, Receiver<PreviewResult>) {
+    pub fn start(ctx: egui::Context, sources: Arc<SourceCache>) -> (Self, Receiver<PreviewResult>) {
         let (send, receive) = mpsc::channel();
         let inbox = Arc::new((Mutex::new(Inbox::default()), Condvar::new()));
         let shared = inbox.clone();
         let latest = Arc::new(AtomicU64::new(0));
         let current = latest.clone();
         std::thread::spawn(move || {
-            let mut decoded = None;
-            let mut proxies: [Option<(u32, DynamicImage)>; 2] = [None, None];
-            let mut scratch = engine::PreviewScratch::default();
-            let mut scratch_edge = 0;
+            let mut tier_cache = [None, None];
             loop {
                 let job = {
                     let (lock, wake) = &*shared;
@@ -61,46 +110,63 @@ impl PreviewWorker {
                     }
                     state.next.take().unwrap()
                 };
-                let started = std::time::Instant::now();
                 let stale = || current.load(Ordering::Relaxed) != job.id;
-                let source_key = (job.path.clone(), job.recipe.raw);
-                if scratch_edge != job.edge
-                    || decoded.as_ref().is_none_or(|(key, _)| key != &source_key)
-                {
-                    scratch = engine::PreviewScratch::default();
-                    scratch_edge = job.edge;
-                }
                 let output = (|| {
-                    if decoded.as_ref().is_none_or(|(key, _)| key != &source_key) {
-                        decoded = Some((
-                            source_key,
-                            engine::develop_with_settings(&job.path, job.recipe.raw, false)
-                                .map_err(|e| e.to_string())?,
-                        ));
-                        proxies = [None, None];
-                    }
-                    let source = &decoded.as_ref().unwrap().1;
-                    let input = if source.width().max(source.height()) <= job.edge {
-                        source
-                    } else {
-                        let proxy = &mut proxies[usize::from(job.edge > 720)];
-                        if proxy.as_ref().is_none_or(|(edge, _)| *edge != job.edge) {
-                            *proxy = Some((
-                                job.edge,
-                                source.resize(
-                                    job.edge,
-                                    job.edge,
-                                    image::imageops::FilterType::Triangle,
-                                ),
-                            ));
+                    let key =
+                        SourceKey::read(&job.path, job.recipe.raw).map_err(|e| e.to_string())?;
+                    if let Some(mask) = &job.overlay {
+                        let source = sources
+                            .get(&key, job.edge)
+                            .map_err(|e| e.to_string())?
+                            .to_rgba8();
+                        let (w, h) = (source.width() as usize, source.height() as usize);
+                        let Some(coverage) = crate::masking::Coverage::new(mask, w, h, &stale)
+                        else {
+                            return Ok(None);
+                        };
+                        let mut image = RgbaImage::new(w as u32, h as u32);
+                        for (i, (pixel, rgba)) in
+                            image.pixels_mut().zip(source.pixels()).enumerate()
+                        {
+                            if i % w.max(1) == 0 && stale() {
+                                return Ok(None);
+                            }
+                            let alpha =
+                                coverage.weight(i, w, h, rgba.0.map(|v| f32::from(v) / 255.0));
+                            *pixel = image::Rgba([255, 75, 135, (alpha * 112.0).round() as u8]);
                         }
-                        &proxy.as_ref().unwrap().1
-                    };
+                        return Ok(Some(image));
+                    }
+                    if job.quick_first && job.edge > 720 {
+                        let proxy = sources.get(&key, 720).map_err(|e| e.to_string())?;
+                        if let Some(image) = engine::preview(
+                            &proxy,
+                            &job.recipe,
+                            job.before,
+                            &mut engine::PreviewScratch::default(),
+                            stale,
+                        ) {
+                            let _ = send.send((job.id, false, Ok(image)));
+                            ctx.request_repaint();
+                        }
+                    }
+                    if stale() {
+                        return Ok(None);
+                    }
+                    let input = sources.get(&key, job.edge).map_err(|e| e.to_string())?;
+                    let tier = &mut tier_cache[usize::from(job.edge > 720)];
+                    if tier
+                        .as_ref()
+                        .is_none_or(|(previous, _)| previous != &(key.clone(), job.edge))
+                    {
+                        *tier = Some(((key, job.edge), engine::PreviewScratch::default()));
+                    }
+                    let (_, scratch) = tier.as_mut().unwrap();
                     Ok(engine::preview(
-                        input,
+                        &input,
                         &job.recipe,
                         job.before,
-                        &mut scratch,
+                        scratch,
                         stale,
                     ))
                 })();
@@ -112,7 +178,7 @@ impl PreviewWorker {
                 if stale() {
                     continue;
                 }
-                if send.send((job.id, started, output)).is_err() {
+                if send.send((job.id, true, output)).is_err() {
                     break;
                 }
                 ctx.request_repaint();
@@ -126,6 +192,12 @@ impl PreviewWorker {
         self.1.store(job.id, Ordering::Relaxed);
         mutex.lock().unwrap().next = Some(job);
         wake.notify_one();
+    }
+
+    pub fn invalidate(&self, id: u64) {
+        let (mutex, _) = &*self.0;
+        self.1.store(id, Ordering::Relaxed);
+        mutex.lock().unwrap().next = None;
     }
 }
 
@@ -158,24 +230,19 @@ pub fn export(
     stop: Arc<AtomicBool>,
     events: Sender<ExportEvent>,
     ctx: egui::Context,
+    sources: Arc<SourceCache>,
 ) {
     std::thread::spawn(move || {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().ok();
         let (prepared, incoming) = mpsc::sync_channel(0);
         let cancelling = stop.clone();
         std::thread::spawn(move || {
-            let mut source: Option<((PathBuf, crate::raw::Settings), Arc<DynamicImage>)> = None;
             for photo in photos {
                 if cancelling.load(Ordering::Relaxed) {
                     break;
                 }
                 let started = std::time::Instant::now();
-                let key = (photo.path.clone(), photo.recipe.raw);
-                let decoded = match &source {
-                    Some((old, image)) if old == &key => Ok(Arc::clone(image)),
-                    _ => decode_for_export(&photo.path, photo.recipe.raw).map(Arc::new),
-                };
-                source = decoded.as_ref().ok().map(|image| (key, image.clone()));
+                let decoded = decode_for_export(&sources, &photo.path, photo.recipe.raw);
                 if prepared.send((photo, decoded, started.elapsed())).is_err() {
                     break;
                 }
@@ -225,19 +292,19 @@ pub fn export(
 }
 
 fn decode_for_export(
+    sources: &SourceCache,
     path: &Path,
     raw: crate::raw::Settings,
-) -> engine::anyhow_result::Result<DynamicImage> {
-    if crate::raw::is_raw(path) {
-        return engine::develop_with_settings(path, raw, false);
+) -> engine::anyhow_result::Result<Arc<DynamicImage>> {
+    if !crate::raw::is_raw(path) {
+        let (width, height) = image::ImageReader::open(path)?
+            .with_guessed_format()?
+            .into_dimensions()?;
+        if u64::from(width) * u64::from(height) > 100_000_000 {
+            return Err("Photo exceeds the native export queue's 100 MP limit".into());
+        }
     }
-    let (width, height) = image::ImageReader::open(path)?
-        .with_guessed_format()?
-        .into_dimensions()?;
-    if u64::from(width) * u64::from(height) > 100_000_000 {
-        return Err("Photo exceeds the native export queue's 100 MP limit".into());
-    }
-    engine::develop_source(path)
+    sources.get(&SourceKey::read(path, raw)?, 0)
 }
 
 pub(crate) fn write(

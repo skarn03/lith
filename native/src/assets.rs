@@ -14,6 +14,19 @@ pub fn icon(ctx: &egui::Context, key: &str, tint: Color32) -> Option<TextureHand
             .1
             .split_once('\'')
             .map(|(path, _)| path)
+    })
+    .or_else(|| match key {
+        "zoom" => Some(r#"<circle cx="10" cy="10" r="6"/><path d="m15 15 5 5M7 10h6m-3-3v6"/>"#),
+        "rotate" => Some(r#"<path d="M3 4v6h6M3 10a9 9 0 1 1 2 8M11 10h6v6h-6z"/>"#),
+        "flip" => Some(r#"<path d="M12 3v18M8 6l-5 9h5V6Zm8 0 5 9h-5V6Z"/>"#),
+        "brush" => Some(r#"<path d="m10 13 8-9a2 2 0 0 1 3 3l-9 8m0 0c0 4-3 6-8 5 2-1 1-3 2-5s4-2 6 0Z"/>"#),
+        "gradient" => Some(r#"<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 8v8m4-6v6m4-4v4m3-2v2"/>"#),
+        "radial" => Some(r#"<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><path d="M12 12h.01"/>"#),
+        "sample" => Some(r#"<path d="m14 7 3-3a2 2 0 0 1 3 3l-3 3M12 6l6 6m-5-3-9 9v2h2l9-9"/>"#),
+        "overlay" => Some(r#"<path d="M2 12s4-6 10-6 10 6 10 6-4 6-10 6S2 12 2 12Z"/><circle cx="12" cy="12" r="2.5"/>"#),
+        "invert" => Some(r#"<circle cx="12" cy="12" r="8"/><path d="M12 4v16m0-4 5-5m-5 1 4-4"/>"#),
+        "erase" => Some(r#"<path d="m3 14 9-10 8 7-8 9H8l-5-6Zm4-4 8 7m-3 3h9"/>"#),
+        _ => None,
     })?;
     let stroke = format!("#{:02x}{:02x}{:02x}", tint.r(), tint.g(), tint.b());
     let svg = format!(

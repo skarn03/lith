@@ -1,3 +1,16 @@
+# Lith 0.24.0
+
+**[Download Windows](https://github.com/skarn03/lith/releases/latest/download/Lith-Windows.exe)** · **[Download Mac (Apple Silicon)](https://github.com/skarn03/lith/releases/latest/download/Lith-Mac-AppleSilicon.dmg)** · **[Download Mac (Intel)](https://github.com/skarn03/lith/releases/latest/download/Lith-Mac-Intel.dmg)**
+
+- **Frame** has preview zoom and free crop with draggable corners and edges. Move the crop by dragging inside it. The same crop is used for preview and export.
+- **Masks** groups the active mask, sub-masks, overlay controls, and local adjustments in clearly marked sections. Brush strokes appear as you draw, with the edited preview updating on release.
+- **Develop** has more color-coded icons, and the mouse wheel scrolls the bottom Batch filmstrip horizontally.
+- **Previews** show animated loading feedback while the current image stays visible during refinement. Preview and export share decoded source images, and RAW development is cached locally.
+
+Windows receives in-app updates. Mac builds are ad-hoc signed and require manual installation from the update notification.
+
+---
+
 # Lith 0.23.1
 
 **[Download Windows](https://github.com/skarn03/lith/releases/latest/download/Lith-Windows.exe)** · **[Download Mac (Apple Silicon)](https://github.com/skarn03/lith/releases/latest/download/Lith-Mac-AppleSilicon.dmg)** · **[Download Mac (Intel)](https://github.com/skarn03/lith/releases/latest/download/Lith-Mac-Intel.dmg)**

@@ -7,6 +7,7 @@ mod engine;
 mod library;
 mod masking;
 mod raw;
+mod source_cache;
 mod studio;
 mod theme;
 mod tone_curve;
@@ -98,9 +99,23 @@ fn smoke_render(
             engine::display(&proxy, &layered, false)
         );
     }
+    layered.phases[1].grade = recipe.phases[0].grade;
+    assert_eq!(
+        engine::preview(&proxy, &layered, false, &mut scratch, || false).unwrap(),
+        engine::display(&proxy, &layered, false)
+    );
+    layered.phases.remove(0);
+    assert_eq!(
+        engine::preview(&proxy, &layered, false, &mut scratch, || false).unwrap(),
+        engine::display(&proxy, &layered, false)
+    );
     let started = std::time::Instant::now();
     let full = engine::render(&source, &recipe, false);
     let rendered = started.elapsed();
+    let fit = source.resize(1536, 1536, image::imageops::FilterType::Triangle);
+    let started = std::time::Instant::now();
+    let _ = engine::display(&fit, &recipe, false);
+    let fit_rendered = started.elapsed();
     assert_eq!(source.dimensions(), full.dimensions());
     assert_ne!(source.to_rgba8().as_raw(), full.to_rgba8().as_raw());
     let started = std::time::Instant::now();
@@ -169,7 +184,7 @@ fn smoke_render(
     std::fs::write(
         folder.join("result.txt"),
         format!(
-            "Source: {} × {}\nProxy resize: {resized:.1?}\nProxy render: {preview:.1?}\nCached strength render: {cached_time:.1?}\nFull render: {rendered:.1?}\nJPEG quality 100 encode + write: {jpeg_time:.1?}\n16-bit PNG encode + write: {png_time:.1?}\nVerified both full-size outputs, gradient coverage, cache parity and cancellation\n",
+            "Source: {} × {}\nProxy resize: {resized:.1?}\nProxy render: {preview:.1?}\nCached strength render: {cached_time:.1?}\nFull render: {rendered:.1?}\n1536px fit render: {fit_rendered:.1?}\nJPEG quality 100 encode + write: {jpeg_time:.1?}\n16-bit PNG encode + write: {png_time:.1?}\nVerified both full-size outputs, gradient coverage, cache parity and cancellation\n",
             source.width(),
             source.height(),
         ),

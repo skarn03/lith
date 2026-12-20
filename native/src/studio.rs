@@ -1,6 +1,6 @@
 use crate::{
     assets,
-    engine::{LookLayer, Phase, Recipe},
+    engine::{Crop, LookLayer, Phase, Recipe},
     library::{self, Photo, Store},
     masking::{Kind, Mask, Point, Stroke},
     worker::{self, ExportEvent, Format, PreviewJob, PreviewResult, PreviewWorker},
@@ -34,6 +34,19 @@ enum EditClipboard {
 }
 
 const EDIT_CLIPBOARD_TAG: &str = "Lith Native photo edits";
+
+#[derive(Default)]
+struct CropEditor {
+    draft: Option<Crop>,
+    drag: Option<(egui::Pos2, Crop, CropHandle)>,
+}
+
+#[derive(Clone, Copy)]
+enum CropHandle {
+    Draw,
+    Move,
+    Resize(i8, i8),
+}
 
 #[derive(Clone, Copy)]
 enum PhaseAction {
@@ -227,6 +240,7 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
 
 pub struct Studio {
     store: Store,
+    sources: Arc<crate::source_cache::SourceCache>,
     state_path: PathBuf,
     installed_session: Option<PathBuf>,
     install_announced: bool,
@@ -237,6 +251,18 @@ pub struct Studio {
     project: String,
     project_name: String,
     show_settings: bool,
+    gallery_open: bool,
+    reveal_filmstrip: bool,
+    phases_open: bool,
+    reference: Option<usize>,
+    survey: bool,
+    collection: Option<usize>,
+    collection_open: bool,
+    collection_draft: library::SmartCollection,
+    exposure_open: bool,
+    exposure_result: Option<Vec<(Photo, f32)>>,
+    exposure_rx: Option<Receiver<Result<Vec<(Photo, f32)>, String>>>,
+    history_preview: Option<Recipe>,
     settings_tab: SettingsTab,
     selected: Option<usize>,
     phase: usize,
@@ -261,6 +287,8 @@ pub struct Studio {
     preview_result: Receiver<PreviewResult>,
     preview_at: Instant,
     preview_ms: Option<u128>,
+    preview_pending: bool,
+    preview_failed: bool,
     maximum_preview: bool,
     effect_category: usize,
     color_panel: crate::color_tools::Panel,
@@ -271,8 +299,18 @@ pub struct Studio {
     mask_erase: bool,
     brush_size: f32,
     mask_handle: u8,
+    mask_overlay_worker: PreviewWorker,
+    mask_overlay_result: Receiver<PreviewResult>,
+    mask_overlay_request: u64,
+    mask_overlay_key: Option<(PathBuf, crate::raw::Settings, Mask)>,
+    mask_overlay_texture: Option<TextureHandle>,
+    mask_drag_old: Option<Recipe>,
+    mask_drag_shape: Option<(Point, Point)>,
     texture: Option<TextureHandle>,
-    last_preview: Option<(PathBuf, Recipe, u32, bool)>,
+    preview_has_frame: bool,
+    preview_crop_source: bool,
+    crop_editor: Option<CropEditor>,
+    last_preview: Option<(PathBuf, Recipe, u32, bool, bool)>,
     refine_at: Option<Instant>,
     save_at: Option<Instant>,
     notice: String,
@@ -291,6 +329,7 @@ pub struct Studio {
     compare_query: String,
     compare_worker: PreviewWorker,
     compare_result: Receiver<PreviewResult>,
+    compare_failed: bool,
     compare_texture: Option<TextureHandle>,
     compare_request: u64,
     shortcut_search: String,
@@ -331,16 +370,26 @@ impl Studio {
             .ok()
             .and_then(|v| serde_json::from_slice(&v).ok())
             .unwrap_or_default();
-        let (preview, preview_result) = PreviewWorker::start(ctx.clone());
-        let (compare_worker, compare_result) = PreviewWorker::start(ctx.clone());
+        let sources = Arc::new(crate::source_cache::SourceCache::default());
+        let (preview, preview_result) = PreviewWorker::start(ctx.clone(), sources.clone());
+        let (compare_worker, compare_result) = PreviewWorker::start(ctx.clone(), sources.clone());
+        let (mask_overlay_worker, mask_overlay_result) =
+            PreviewWorker::start(ctx.clone(), sources.clone());
         let (thumb_jobs, jobs) = mpsc::sync_channel::<PathBuf>(16);
         let (send, thumb_result) = mpsc::channel();
         let repaint = ctx.clone();
+        let thumbnail_sources = sources.clone();
         std::thread::spawn(move || {
             while let Ok(path) = jobs.recv() {
-                let image = crate::engine::develop_with_settings(&path, Default::default(), true)
-                    .ok()
-                    .map(|v| v.thumbnail(168, 112).into_rgba8());
+                let image = if let Some(source) =
+                    thumbnail_sources.existing_decode(&path, Default::default())
+                {
+                    Some(source.thumbnail(168, 112).into_rgba8())
+                } else {
+                    crate::engine::develop_with_settings(&path, Default::default(), true)
+                        .ok()
+                        .map(|v| v.thumbnail(168, 112).into_rgba8())
+                };
                 if send.send((path, image)).is_err() {
                     break;
                 }
@@ -401,6 +450,7 @@ impl Studio {
         let mut app = Self {
             photos: store.imported.clone(),
             store,
+            sources,
             state_path,
             installed_session: std::env::var_os("LITH_INSTALL_SESSION").map(PathBuf::from),
             install_announced: false,
@@ -410,6 +460,18 @@ impl Studio {
             project: "All projects".into(),
             project_name: String::new(),
             show_settings: false,
+            gallery_open: false,
+            reveal_filmstrip: false,
+            phases_open: false,
+            reference: None,
+            survey: false,
+            collection: None,
+            collection_open: false,
+            collection_draft: Default::default(),
+            exposure_open: false,
+            exposure_result: None,
+            exposure_rx: None,
+            history_preview: None,
             settings_tab: SettingsTab::Projects,
             selected: None,
             phase: 0,
@@ -434,6 +496,8 @@ impl Studio {
             preview_result,
             preview_at: Instant::now(),
             preview_ms: None,
+            preview_pending: false,
+            preview_failed: false,
             maximum_preview: true,
             effect_category: 0,
             color_panel: Default::default(),
@@ -444,7 +508,17 @@ impl Studio {
             mask_erase: false,
             brush_size: 0.04,
             mask_handle: 0,
+            mask_overlay_worker,
+            mask_overlay_result,
+            mask_overlay_request: 0,
+            mask_overlay_key: None,
+            mask_overlay_texture: None,
+            mask_drag_old: None,
+            mask_drag_shape: None,
             texture: None,
+            preview_has_frame: false,
+            preview_crop_source: false,
+            crop_editor: None,
             last_preview: None,
             refine_at: None,
             save_at: None,
@@ -464,6 +538,7 @@ impl Studio {
             compare_query: String::new(),
             compare_worker,
             compare_result,
+            compare_failed: false,
             compare_texture: None,
             compare_request: 0,
             shortcut_search: String::new(),
@@ -500,6 +575,8 @@ impl Studio {
     }
 
     fn open_catalog(&mut self, path: &Path) {
+        self.reference = None;
+        self.survey = false;
         self.batch_targets.clear();
         self.compare_with = None;
         self.compare_original = false;
@@ -507,6 +584,9 @@ impl Studio {
         match library::catalog(path, &assets::looks()) {
             Ok(catalog) => {
                 self.selected = None;
+                self.request += 1;
+                self.preview.invalidate(self.request);
+                self.texture = None;
                 self.photos = self.store.imported.clone();
                 self.photos
                     .extend(catalog.photos.into_iter().map(|mut photo| {
@@ -547,6 +627,14 @@ impl Studio {
     }
 
     fn select(&mut self, index: usize) {
+        self.crop_editor = None;
+        self.mask_drag_old = None;
+        self.mask_drag_shape = None;
+        self.settle_history();
+        self.reveal_filmstrip = true;
+        self.history_preview = None;
+        self.request += 1;
+        self.preview.invalidate(self.request);
         if self.compare_with == Some(index) {
             self.compare_with = None;
         }
@@ -576,6 +664,10 @@ impl Studio {
         self.zoom = 1.0;
         self.pan = Vec2::ZERO;
         self.texture = None;
+        self.preview_has_frame = false;
+        self.preview_crop_source = false;
+        self.preview_pending = false;
+        self.preview_failed = false;
         self.last_preview = None;
     }
 
@@ -591,6 +683,7 @@ impl Studio {
     }
 
     fn save(&mut self) {
+        self.settle_history();
         self.remember();
         if let Err(e) = library::save(&self.state_path, &self.store) {
             self.notice = format!("Could not save edits: {e}");
@@ -657,17 +750,53 @@ impl Studio {
                             .unwrap_or(p.favorite))
                     && (!self.only_rejected || self.store.rejected.contains(&p.key))
                     && (query.is_empty() || p.name.to_lowercase().contains(&query))
+                    && self
+                        .collection
+                        .and_then(|i| self.store.collections.get(i))
+                        .is_none_or(|rule| {
+                            let recipe = self.store.edits.get(&p.key).unwrap_or(&p.recipe);
+                            self.store.ratings.get(&p.key).copied().unwrap_or(p.rating)
+                                >= rule.minimum_rating
+                                && (!rule.edited || recipe != &Recipe::default())
+                                && (!rule.pending_export || !self.store.exported.contains(&p.key))
+                        })
             })
             .map(|(index, _)| index)
             .collect()
     }
 
     fn drain(&mut self, ctx: &egui::Context) {
-        while let Ok((id, _, result)) = self.compare_result.try_recv() {
-            if id == self.compare_request
+        while let Ok((id, _, result)) = self.mask_overlay_result.try_recv() {
+            if id == self.mask_overlay_request
                 && let Ok(image) = result
             {
-                self.compare_texture = Some(texture(ctx, "Compare", image));
+                self.mask_overlay_texture = Some(texture(ctx, "Mask coverage", image));
+            }
+        }
+        if let Some(result) = self
+            .exposure_rx
+            .as_ref()
+            .and_then(|rx| match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("Exposure matching stopped".into()))
+                }
+                Err(mpsc::TryRecvError::Empty) => None,
+            })
+        {
+            self.exposure_rx = None;
+            match result {
+                Ok(matches) if self.exposure_open => self.exposure_result = Some(matches),
+                Ok(_) => {}
+                Err(error) => self.notice = error,
+            }
+        }
+        while let Ok((id, _, result)) = self.compare_result.try_recv() {
+            if id == self.compare_request {
+                match result {
+                    Ok(image) => self.compare_texture = Some(texture(ctx, "Compare", image)),
+                    Err(_) => self.compare_failed = true,
+                }
             }
         }
         while let Ok((path, name, image)) = self.look_results.try_recv() {
@@ -677,10 +806,11 @@ impl Studio {
                     .insert(name, texture(ctx, "Look thumbnail", image));
             }
         }
-        while let Ok((id, _started, result)) = self.preview_result.try_recv() {
+        while let Ok((id, done, result)) = self.preview_result.try_recv() {
             if id != self.request {
                 continue;
             }
+            self.preview_pending = !done;
             match result {
                 Ok(image) => {
                     let size = [image.width() as usize, image.height() as usize];
@@ -695,8 +825,13 @@ impl Studio {
                         ));
                     }
                     self.preview_ms = Some(self.preview_at.elapsed().as_millis());
+                    if let Some((_, recipe, _, before, crop_source)) = &self.last_preview {
+                        self.preview_has_frame = !before && recipe.has_frame();
+                        self.preview_crop_source = *crop_source;
+                    }
                 }
                 Err(error) => {
+                    self.preview_failed = true;
                     self.notice = error;
                 }
             }
@@ -717,11 +852,12 @@ impl Studio {
             for event in events.try_iter() {
                 match event {
                     ExportEvent::Written(key) => {
+                        self.store.exported.insert(key.clone());
+                        queue_changed = true;
                         self.export_done += 1;
                         if self.export_from_queue {
                             self.store.queue.retain(|p| p.key != key);
                             self.store.queue_failures.remove(&key);
-                            queue_changed = true;
                         }
                     }
                     ExportEvent::Failed(key, error) => {
@@ -754,14 +890,45 @@ impl Studio {
         }
     }
 
-    fn schedule(&mut self, ctx: &egui::Context, view_edge: f32) {
+    fn schedule(
+        &mut self,
+        ctx: &egui::Context,
+        view_edge: f32,
+        mask_canvas_visible: bool,
+        crop_source: bool,
+    ) {
+        if self.mask_drag_old.is_some() {
+            return;
+        }
         let Some(index) = self.selected else {
             return;
         };
         let photo = &self.photos[index];
-        let mut recipe = photo.recipe.clone();
-        if let Some(look) = &self.audition {
+        let mut recipe = self
+            .history_preview
+            .clone()
+            .unwrap_or_else(|| photo.recipe.clone());
+        if self.history_preview.is_none()
+            && let Some(look) = &self.audition
+        {
             recipe.phases[self.phase].looks.push(look.clone());
+        }
+        if mask_canvas_visible
+            && self.tab == 6
+            && !self.before
+            && self.history_preview.is_none()
+            && !recipe.phases[self.phase].masks.is_empty()
+        {
+            recipe.rotation = 0;
+            recipe.flip = false;
+            recipe.ratio = 0.;
+            recipe.crop = None;
+            recipe.border = 0.;
+        }
+        if crop_source {
+            recipe.ratio = 0.;
+            recipe.crop = None;
+            recipe.border = 0.;
         }
         let now = Instant::now();
         let interactive = self.refine_at.is_some_and(|end| now < end);
@@ -769,40 +936,50 @@ impl Studio {
             ctx.request_repaint_after(end - now);
         }
         if interactive
-            && let Some((path, rendered, _, _)) = &self.last_preview
+            && let Some((path, rendered, _, _, _)) = &self.last_preview
             && *path == photo.path
             && rendered.raw != recipe.raw
         {
             return;
         }
-        let fit = (view_edge * ctx.pixels_per_point() * 1.15).clamp(800.0, 2000.0) as u32;
-        let edge = if interactive {
-            fit.min(720)
-        } else if self.maximum_preview {
-            ctx.input(|i| i.max_texture_side).clamp(2048, 8192) as u32
-        } else if self.zoom > 1.0 {
-            (fit as f32 * self.zoom).min(4096.0) as u32
+        let limit = ctx.input(|i| i.max_texture_side).clamp(800, 8192) as f32;
+        let fit = (view_edge * ctx.pixels_per_point() * 1.15).clamp(800.0, limit.min(2560.0));
+        let detail = (fit * self.zoom.max(1.0)).min(if self.maximum_preview {
+            limit
         } else {
-            fit
+            limit.min(4096.0)
+        });
+        let edge = if interactive {
+            720
+        } else {
+            ((detail as u32).div_ceil(128) * 128).min(limit as u32)
         };
-        let before = self.before && !self.compare_original && self.compare_with.is_none();
-        let signature = (photo.path.clone(), recipe, edge, before);
+        let before = self.before
+            && !self.compare_original
+            && self.compare_with.is_none()
+            && self.reference.is_none();
+        let signature = (photo.path.clone(), recipe, edge, before, crop_source);
         if self.last_preview.as_ref() == Some(&signature) {
             return;
         }
         self.request += 1;
         self.preview_at = now;
+        self.preview_pending = true;
+        self.preview_failed = false;
         self.preview.submit(PreviewJob {
             id: self.request,
             path: signature.0.clone(),
             recipe: signature.1.clone(),
             edge,
             before,
+            quick_first: self.last_preview.is_none(),
+            overlay: None,
         });
         self.last_preview = Some(signature);
     }
 
     fn edit(&mut self, old: Recipe, ctx: &egui::Context) {
+        self.history_preview = None;
         if self.edit_anchor.is_none() {
             self.edit_anchor = Some(old);
             self.redo.clear();
@@ -816,6 +993,9 @@ impl Studio {
 
     fn settle_history(&mut self) {
         if let Some(old) = self.edit_anchor.take() {
+            if let Some(photo) = self.selected.and_then(|i| self.photos.get(i)) {
+                self.store.record_edit(&photo.key, &old, &photo.recipe);
+            }
             if self.undo.len() == 32 {
                 self.undo.remove(0);
             }
@@ -834,7 +1014,10 @@ impl Studio {
             (&mut self.undo, &mut self.redo)
         };
         if let Some(recipe) = from.pop() {
-            to.push(std::mem::replace(&mut photo.recipe, recipe));
+            let old = std::mem::replace(&mut photo.recipe, recipe);
+            self.store.record_edit(&photo.key, &old, &photo.recipe);
+            to.push(old);
+            self.history_preview = None;
             self.phase = self.phase.min(photo.recipe.phases.len() - 1);
             self.audition = None;
             self.phase_selection.clear();
@@ -918,6 +1101,7 @@ impl Studio {
             return;
         };
         self.settle_history();
+        self.crop_editor = None;
         let old = std::mem::take(&mut self.photos[index].recipe);
         self.phase = 0;
         self.phase_selection.clear();
@@ -957,6 +1141,7 @@ impl Studio {
         photo.key = format!("virtual:{id}:{}", self.store.imported.len());
         self.store.imported.push(photo.clone());
         self.photos.insert(index + 1, photo);
+        self.reference = None;
         self.batch_targets.clear();
         self.compare_with = None;
         if let Some(selected) = self.selected.as_mut()
@@ -1002,6 +1187,22 @@ impl Studio {
         if std::mem::take(&mut self.gallery_focus) {
             search.request_focus();
         }
+        egui::ComboBox::from_id_salt("smart collections")
+            .selected_text(
+                self.collection
+                    .and_then(|i| self.store.collections.get(i))
+                    .map_or("All collections", |c| &c.name),
+            )
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.collection, None, "All collections");
+                for (i, rule) in self.store.collections.iter().enumerate() {
+                    ui.selectable_value(&mut self.collection, Some(i), &rule.name);
+                }
+                if ui.button("Create collection…").clicked() {
+                    self.collection_open = true;
+                    ui.close_menu();
+                }
+            });
         ui.horizontal_wrapped(|ui| {
             if ui
                 .selectable_label(!self.only_favorites && !self.only_rejected, "All")
@@ -1039,11 +1240,27 @@ impl Studio {
                 });
         });
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(self.selected.is_some(), egui::Button::new("Batch sync"))
-                .clicked()
-            {
-                self.batch_open = true;
+            ui.menu_button("Batch", |ui| {
+                if ui
+                    .add_enabled(self.selected.is_some(), egui::Button::new("Sync edits…"))
+                    .clicked()
+                {
+                    self.batch_open = true;
+                    ui.close_menu();
+                }
+                if ui
+                    .add_enabled(
+                        self.selected.is_some(),
+                        egui::Button::new("Match exposure…"),
+                    )
+                    .clicked()
+                {
+                    self.exposure_open = true;
+                    ui.close_menu();
+                }
+            });
+            if ui.button("Survey").clicked() {
+                self.start_survey();
             }
             if !self.batch_targets.is_empty() {
                 ui.weak(format!("{} targets", self.batch_targets.len()));
@@ -1055,6 +1272,7 @@ impl Studio {
         let mut copy = None;
         let mut paste = None;
         let mut compare = None;
+        let mut pin = None;
         let mut target = None;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -1108,6 +1326,10 @@ impl Studio {
                                 ui.visuals().text_color(),
                             );
                             response.context_menu(|ui| {
+                                if ui.button("Pin as editing reference").clicked() {
+                                    pin = Some(index);
+                                    ui.close_menu();
+                                }
                                 if ui.button("Compare with current photo").clicked() {
                                     compare = Some(index);
                                     ui.close_menu();
@@ -1166,6 +1388,9 @@ impl Studio {
         if let Some(i) = compare {
             self.compare_photo(i, ui.ctx());
         }
+        if let Some(i) = pin {
+            self.pin_reference(i, ui.ctx());
+        }
         if let Some(index) = duplicate {
             self.virtual_copy(index);
         }
@@ -1211,6 +1436,7 @@ impl Studio {
                     .get(&photo.key)
                     .cloned()
                     .unwrap_or_else(|| photo.recipe.clone());
+                let original = recipe.clone();
                 let target = if self.phase < recipe.phases.len() {
                     self.phase
                 } else {
@@ -1221,6 +1447,7 @@ impl Studio {
                     recipe.phases.len() - 1
                 };
                 sync_sections(&mut recipe.phases[target], &phase, self.batch_sections);
+                self.store.record_edit(&photo.key, &original, &recipe);
                 self.store.edits.insert(photo.key.clone(), recipe.clone());
                 photo.recipe = recipe;
                 count += 1;
@@ -1230,10 +1457,406 @@ impl Studio {
         }
     }
 
+    fn match_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = self.exposure_open;
+        let mut apply = false;
+        egui::Window::new("Match exposure")
+            .open(&mut open)
+            .show(ctx, |ui| {
+                let Some(i) = self.selected else {
+                    ui.label("Select a reference photo");
+                    return;
+                };
+                ui.label(format!("Reference · {}", self.photos[i].name));
+                if self.exposure_rx.is_some() {
+                    ui.spinner();
+                    ui.label("Measuring edited brightness…");
+                } else if let Some(matches) = &mut self.exposure_result {
+                    egui::ScrollArea::vertical()
+                        .max_height(280.0)
+                        .show(ui, |ui| {
+                            for (photo, ev) in matches {
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::DragValue::new(ev)
+                                            .range(-2.0..=2.0)
+                                            .speed(0.02)
+                                            .suffix(" EV"),
+                                    );
+                                    ui.label(&photo.name);
+                                });
+                            }
+                        });
+                    apply = crate::theme::primary(ui, "Apply exposure changes").clicked();
+                } else {
+                    if ui.button("Select visible photos").clicked() {
+                        self.batch_targets =
+                            self.visible().into_iter().filter(|j| *j != i).collect();
+                    }
+                    let targets: Vec<_> = self
+                        .batch_targets
+                        .iter()
+                        .filter(|&&j| j != i)
+                        .map(|&j| self.photos[j].clone())
+                        .collect();
+                    ui.weak(format!(
+                        "{} targets · Uses visible brightness after edits",
+                        targets.len()
+                    ));
+                    if ui
+                        .add_enabled(
+                            !targets.is_empty(),
+                            egui::Button::new("Calculate adjustments"),
+                        )
+                        .clicked()
+                    {
+                        let (send, receive) = mpsc::channel();
+                        self.exposure_rx = Some(receive);
+                        worker::match_exposure(
+                            ctx.clone(),
+                            self.sources.clone(),
+                            self.photos[i].clone(),
+                            targets,
+                            send,
+                        );
+                    }
+                }
+            });
+        if apply && let Some(matches) = self.exposure_result.take() {
+            let mut count = 0;
+            for (original, ev) in matches {
+                if let Some(photo) = self.photos.iter_mut().find(|p| p.key == original.key)
+                    && photo.recipe == original.recipe
+                    && ev.abs() >= 0.01
+                {
+                    photo.recipe.phases.push(Phase {
+                        name: "Matched exposure".into(),
+                        grade: crate::engine::Grade {
+                            exposure: ev,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    });
+                    self.store
+                        .record_edit(&photo.key, &original.recipe, &photo.recipe);
+                    self.store
+                        .edits
+                        .insert(photo.key.clone(), photo.recipe.clone());
+                    count += 1;
+                }
+            }
+            self.save();
+            self.feedback(format!("Matched exposure on {count} photos"));
+            open = false;
+        }
+        self.exposure_open = open;
+        if !open {
+            self.exposure_result = None;
+        }
+    }
+
+    fn collections_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = self.collection_open;
+        let mut save = false;
+        egui::Window::new("Smart collections")
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.text_edit_singleline(&mut self.collection_draft.name);
+                ui.add(
+                    egui::Slider::new(&mut self.collection_draft.minimum_rating, 0..=5)
+                        .text("Minimum stars"),
+                );
+                ui.checkbox(&mut self.collection_draft.edited, "Edited photos");
+                ui.checkbox(
+                    &mut self.collection_draft.pending_export,
+                    "Never exported in Studio",
+                );
+                save = ui
+                    .add_enabled(
+                        !self.collection_draft.name.trim().is_empty(),
+                        egui::Button::new("Save collection"),
+                    )
+                    .clicked();
+            });
+        if save {
+            let draft = std::mem::take(&mut self.collection_draft);
+            if let Some(i) = self
+                .store
+                .collections
+                .iter()
+                .position(|c| c.name == draft.name)
+            {
+                self.store.collections[i] = draft;
+                self.collection = Some(i);
+            } else {
+                self.collection = Some(self.store.collections.len());
+                self.store.collections.push(draft);
+            }
+            self.gallery_open = true;
+            self.save();
+            open = false;
+        }
+        self.collection_open = open;
+    }
+
+    fn history_menu(&mut self, ui: &mut egui::Ui, index: usize, key: &str) {
+        ui.menu_button("History", |ui| {
+            let mut preview = None;
+            if let Some(entries) = self.store.history.get(key) {
+                for (i, (_, recipe)) in entries.iter().enumerate().rev() {
+                    let label = if i + 1 == entries.len() {
+                        format!("Edit {} · latest", i + 1)
+                    } else {
+                        format!("Edit {}", i + 1)
+                    };
+                    if ui.button(label).clicked() {
+                        preview = Some(recipe.clone());
+                        ui.close_menu();
+                    }
+                }
+            } else {
+                ui.weak("New edits appear here");
+            }
+            self.snapshot_menu(ui, index, key);
+            if let Some(recipe) = preview {
+                self.audition = None;
+                self.before = false;
+                self.history_preview = Some(recipe);
+            }
+        });
+    }
+
+    fn filmstrip(&mut self, ui: &mut egui::Ui) {
+        let photos = self.visible();
+        let mut picked = None;
+        let mut pinned = None;
+        let mut copied = None;
+        let mut duplicated = None;
+        let mut compared = None;
+        let mut selected_target = None;
+        let selected = self.selected;
+        let id = ui.make_persistent_id(egui::Id::new("photo filmstrip"));
+        let stride = 86.0;
+        let mut strip = egui::ScrollArea::horizontal().id_salt("photo filmstrip");
+        if std::mem::take(&mut self.reveal_filmstrip)
+            && let Some(position) = photos.iter().position(|i| Some(*i) == selected)
+        {
+            let current = egui::scroll_area::State::load(ui.ctx(), id).map_or(0., |s| s.offset.x);
+            let target = position as f32 * stride;
+            let width = ui.available_width().max(stride);
+            if target < current || target + stride > current + width {
+                strip = strip.horizontal_scroll_offset((target - width / 2.).max(0.));
+            }
+        }
+        ui.scope(|ui| {
+            ui.style_mut().always_scroll_the_only_direction = true;
+            strip.show_viewport(ui, |ui, viewport| {
+                let count = photos.len();
+                let first = (viewport.min.x / stride).floor().max(0.0) as usize;
+                let end = ((viewport.max.x / stride).ceil() as usize + 1).min(count);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.add_space(first.min(count) as f32 * stride);
+                    for &i in photos.get(first..end).unwrap_or_default() {
+                        let (rect, hit) =
+                            ui.allocate_exact_size(Vec2::new(82.0, 54.0), egui::Sense::click());
+                        let active = selected == Some(i) || self.batch_targets.contains(&i);
+                        ui.painter().rect(
+                            rect,
+                            5.0,
+                            ui.visuals().faint_bg_color,
+                            if active {
+                                ui.visuals().selection.stroke
+                            } else {
+                                ui.visuals().window_stroke
+                            },
+                            egui::StrokeKind::Inside,
+                        );
+                        self.paint_thumbnail(ui, i, rect.shrink(4.0));
+                        let hit = hit.on_hover_text(&self.photos[i].name);
+                        if hit.clicked() {
+                            if ui.input(|i| i.modifiers.command) {
+                                selected_target = Some(i);
+                            } else {
+                                picked = Some(i);
+                            }
+                        }
+                        hit.context_menu(|ui| {
+                            if ui.button("Pin as editing reference").clicked() {
+                                pinned = Some(i);
+                                ui.close_menu();
+                            }
+                            if ui.button("Compare with current photo").clicked() {
+                                compared = Some(i);
+                                ui.close_menu();
+                            }
+                            if ui.button("Create virtual copy").clicked() {
+                                duplicated = Some(i);
+                                ui.close_menu();
+                            }
+                            if ui.button("Copy all edits").clicked() {
+                                copied = Some(i);
+                                ui.close_menu();
+                            }
+                        });
+                    }
+                    ui.add_space(count.saturating_sub(end) as f32 * stride);
+                });
+            });
+        });
+        if let Some(i) = picked {
+            self.select(i);
+        }
+        if let Some(i) = pinned {
+            self.pin_reference(i, ui.ctx());
+        }
+        if let Some(i) = compared {
+            self.compare_photo(i, ui.ctx());
+        }
+        if let Some(i) = copied {
+            self.copy_settings(i, true, ui.ctx());
+        }
+        if let Some(i) = selected_target
+            && !self.batch_targets.insert(i)
+        {
+            self.batch_targets.remove(&i);
+        }
+        if let Some(i) = duplicated {
+            self.virtual_copy(i);
+        }
+    }
+
+    fn paint_thumbnail(&mut self, ui: &egui::Ui, index: usize, rect: egui::Rect) {
+        let photo = &self.photos[index];
+        let path = photo.thumbnail.as_ref().unwrap_or(&photo.path);
+        if let Some(Some(tex)) = self.thumbs.get(path) {
+            let size = tex.size_vec2();
+            let scale = (rect.width() / size.x).min(rect.height() / size.y);
+            ui.painter().image(
+                tex.id(),
+                egui::Rect::from_center_size(rect.center(), size * scale),
+                unit_rect(),
+                Color32::WHITE,
+            );
+        } else if !self.thumbs.contains_key(path) && self.thumb_jobs.try_send(path.clone()).is_ok()
+        {
+            self.thumbs.insert(path.clone(), None);
+        }
+    }
+
+    fn pin_reference(&mut self, index: usize, ctx: &egui::Context) {
+        self.reference = Some(index);
+        self.compare_with = None;
+        self.compare_original = false;
+        self.survey = false;
+        self.history_preview = None;
+        self.remember();
+        self.refresh_comparison(index, false, ctx);
+    }
+
+    fn survey_view(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.heading("Survey");
+            ui.weak("Ctrl-click to add photos");
+            if ui.button("Done").clicked() {
+                self.survey = false;
+            }
+        });
+        let candidates: Vec<_> = self.batch_targets.iter().copied().collect();
+        let mut remove = None;
+        let mut edit = None;
+        let mut inspect = None;
+        let columns = ((ui.available_width() / 220.0) as usize).max(1);
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for row in candidates.chunks(columns) {
+                ui.columns(columns, |panes| {
+                    for (pane, &i) in panes.iter_mut().zip(row) {
+                        let (rect, hit) = pane.allocate_exact_size(
+                            Vec2::new(pane.available_width(), 150.0),
+                            egui::Sense::click(),
+                        );
+                        self.paint_thumbnail(pane, i, rect);
+                        if hit.double_clicked() {
+                            edit = Some(i);
+                        }
+                        hit.context_menu(|ui| {
+                            if ui.button("Compare at full detail").clicked() {
+                                inspect = Some(i);
+                                ui.close_menu();
+                            }
+                        });
+                        pane.horizontal_wrapped(|ui| {
+                            let photo = &self.photos[i];
+                            let key = photo.key.clone();
+                            ui.add(egui::Label::new(&photo.name).truncate());
+                            let mut rating = self
+                                .store
+                                .ratings
+                                .get(&key)
+                                .copied()
+                                .unwrap_or(photo.rating);
+                            if ui
+                                .add(egui::DragValue::new(&mut rating).range(0..=5).suffix(" ★"))
+                                .changed()
+                            {
+                                self.store.ratings.insert(key.clone(), rating);
+                                self.save();
+                            }
+                            if ui
+                                .selectable_label(self.store.rejected.contains(&key), "Reject")
+                                .clicked()
+                            {
+                                if !self.store.rejected.remove(&key) {
+                                    self.store.rejected.insert(key);
+                                }
+                                self.save();
+                            }
+                            if ui
+                                .small_button("×")
+                                .on_hover_text("Remove from survey")
+                                .clicked()
+                            {
+                                remove = Some(i);
+                            }
+                        });
+                    }
+                });
+            }
+        });
+        if let Some(i) = remove {
+            self.batch_targets.remove(&i);
+        }
+        if let Some(i) = edit {
+            self.survey = false;
+            self.select(i);
+        }
+        if let Some(i) = inspect {
+            if self.selected == Some(i) {
+                self.survey = false;
+                self.compare_original = true;
+                self.refresh_comparison(i, true, ui.ctx());
+            } else {
+                self.compare_photo(i, ui.ctx());
+            }
+        }
+    }
+
+    fn start_survey(&mut self) {
+        if self.batch_targets.is_empty() {
+            self.batch_targets = self.visible().into_iter().take(12).collect();
+        }
+        self.survey = true;
+        self.reference = None;
+        self.compare_original = false;
+        self.compare_with = None;
+    }
+
     fn compare_photo(&mut self, index: usize, ctx: &egui::Context) {
         if self.selected == Some(index) {
             return;
         }
+        self.reference = None;
+        self.survey = false;
         self.compare_original = false;
         self.compare_with = Some(index);
         self.refresh_comparison(index, false, ctx);
@@ -1241,6 +1864,7 @@ impl Studio {
 
     fn refresh_comparison(&mut self, index: usize, original: bool, ctx: &egui::Context) {
         self.compare_texture = None;
+        self.compare_failed = false;
         self.compare_request += 1;
         let p = &self.photos[index];
         self.compare_worker.submit(PreviewJob {
@@ -1254,6 +1878,8 @@ impl Studio {
                 .unwrap_or_else(|| p.recipe.clone()),
             edge: ctx.input(|i| i.max_texture_side).clamp(2048, 8192) as u32,
             before: original,
+            quick_first: true,
+            overlay: None,
         });
     }
 
@@ -1262,9 +1888,20 @@ impl Studio {
             return;
         };
         let original = self.compare_original;
-        let b = self.compare_with.unwrap_or(a);
+        let pinned = self.reference.is_some();
+        let b = self.reference.or(self.compare_with).unwrap_or(a);
         ui.horizontal_wrapped(|ui| {
-            ui.heading("Review");
+            ui.heading(if pinned {
+                "Reference editing"
+            } else {
+                "Review"
+            });
+            if pinned {
+                if ui.button("Unpin").clicked() {
+                    self.reference = None;
+                }
+                return;
+            }
             if ui.selectable_label(original, "Before / after").clicked() && !original {
                 self.compare_with = None;
                 self.compare_original = true;
@@ -1336,10 +1973,11 @@ impl Studio {
         });
         let h = ui.available_height().max(30.0);
         let background = ui.visuals().extreme_bg_color;
-        let muted = crate::theme::secondary(ui.visuals());
+        let ctx = ui.ctx().clone();
         ui.columns(2, |columns| {
             let mut panes = Vec::with_capacity(2);
-            for (side, (ui, index)) in columns.iter_mut().zip([a, b]).enumerate() {
+            let ordered = if pinned { [b, a] } else { [a, b] };
+            for (side, (ui, index)) in columns.iter_mut().zip(ordered).enumerate() {
                 ui.horizontal(|ui| {
                     if original {
                         ui.strong(if side == 0 { "Edited" } else { "Original" });
@@ -1348,7 +1986,16 @@ impl Studio {
                     let p = &self.photos[index];
                     let key = p.key.clone();
                     let rating = self.store.ratings.get(&key).copied().unwrap_or(p.rating);
-                    ui.add(egui::Label::new(RichText::new(&p.name).strong()).truncate());
+                    let title = if pinned {
+                        format!(
+                            "{} · {}",
+                            if side == 0 { "Pinned" } else { "Editing" },
+                            p.name
+                        )
+                    } else {
+                        p.name.clone()
+                    };
+                    ui.add(egui::Label::new(RichText::new(title).strong()).truncate());
                     ui.menu_button(
                         if rating == 0 {
                             "Rate".into()
@@ -1384,7 +2031,7 @@ impl Studio {
                     Vec2::new(ui.available_width(), (h - 34.0).max(25.0)),
                     egui::Sense::click_and_drag(),
                 );
-                if response.double_clicked() {
+                if response.double_clicked() && !(pinned && side == 1 && self.tab == 6) {
                     self.zoom = if self.zoom > 1.0 { 1.0 } else { 2.0 };
                     self.pan = Vec2::ZERO;
                 }
@@ -1397,15 +2044,17 @@ impl Studio {
                         }
                     }
                 }
-                if self.zoom > 1.0 && response.dragged() {
+                if self.zoom > 1.0 && response.dragged() && !(pinned && side == 1 && self.tab == 6)
+                {
                     self.pan += ui.input(|i| i.pointer.delta());
                 }
                 let painter = ui.painter().with_clip_rect(rect);
-                panes.push((painter, rect));
+                panes.push((painter, rect, response));
             }
-            for (side, (painter, rect)) in panes.into_iter().enumerate() {
+            for (side, (ui, (painter, rect, response))) in columns.iter().zip(panes).enumerate() {
                 painter.rect_filled(rect, 8.0, background);
-                let tex = if side == 0 {
+                let active = if pinned { side == 1 } else { side == 0 };
+                let tex = if active {
                     self.texture.as_ref()
                 } else {
                     self.compare_texture.as_ref()
@@ -1413,24 +2062,28 @@ impl Studio {
                 if let Some(tex) = tex {
                     let size = tex.size_vec2();
                     let scale = (rect.width() / size.x).min(rect.height() / size.y) * self.zoom;
-                    painter.image(
-                        tex.id(),
-                        egui::Rect::from_center_size(rect.center() + self.pan, size * scale),
-                        unit_rect(),
-                        Color32::WHITE,
-                    );
+                    let photo_rect =
+                        egui::Rect::from_center_size(rect.center() + self.pan, size * scale);
+                    painter.image(tex.id(), photo_rect, unit_rect(), Color32::WHITE);
+                    if pinned && active && self.tab == 6 {
+                        self.mask_canvas(a, photo_rect, &response, &painter, &ctx);
+                    }
                 } else {
-                    painter.text(
-                        rect.center(),
-                        Align2::CENTER_CENTER,
-                        "Preparing preview…",
-                        egui::FontId::proportional(13.0),
-                        muted,
+                    preview_status(
+                        ui,
+                        &painter,
+                        rect,
+                        true,
+                        if active {
+                            self.preview_failed
+                        } else {
+                            self.compare_failed
+                        },
                     );
                 }
             }
         });
-        self.schedule(ui.ctx(), h);
+        self.schedule(ui.ctx(), h, pinned, false);
     }
 
     fn develop(&mut self, ui: &mut egui::Ui) {
@@ -1443,7 +2096,7 @@ impl Studio {
             .show(ui, |ui| {
                 for (i, (icon, label, _)) in TOOLS.iter().enumerate() {
                     let (rect, response) =
-                        ui.allocate_exact_size(Vec2::new(tile_width, 53.0), egui::Sense::click());
+                        ui.allocate_exact_size(Vec2::new(tile_width, 44.0), egui::Sense::click());
                     let active = self.tab == i;
                     let v = ui.visuals();
                     let hover = ui.ctx().animate_bool(response.id, response.hovered());
@@ -1472,14 +2125,14 @@ impl Studio {
                     );
                     if let Some(icon) = self.icons.get(icon) {
                         let icon_rect = egui::Rect::from_center_size(
-                            egui::pos2(rect.center().x, rect.top() + 17.0),
-                            Vec2::splat(19.0),
+                            egui::pos2(rect.center().x, rect.top() + 13.0),
+                            Vec2::splat(16.0),
                         );
                         ui.painter()
                             .image(icon.id(), icon_rect, unit_rect(), Color32::WHITE);
                     }
                     ui.painter().text(
-                        egui::pos2(rect.center().x, rect.bottom() - 13.0),
+                        egui::pos2(rect.center().x, rect.bottom() - 10.0),
                         Align2::CENTER_CENTER,
                         label,
                         egui::FontId::proportional(12.0),
@@ -1491,6 +2144,9 @@ impl Studio {
                         .clicked()
                     {
                         self.tab = i;
+                        if i != 4 {
+                            self.crop_editor = None;
+                        }
                     }
                     if i % 4 == 3 {
                         ui.end_row();
@@ -1506,17 +2162,29 @@ impl Studio {
             return;
         };
         let old = self.photos[index].recipe.clone();
-        let phase = &old.phases[self.phase];
         ui.horizontal(|ui| {
-            ui.strong(TOOLS[self.tab].1);
+            let previous = self.phase;
+            egui::ComboBox::from_id_salt("develop phase")
+                .selected_text(&old.phases[self.phase].name)
+                .show_ui(ui, |ui| {
+                    for (index, phase) in old.phases.iter().enumerate() {
+                        ui.selectable_value(&mut self.phase, index, &phase.name);
+                    }
+                });
+            if previous != self.phase {
+                self.phase_selection.clear();
+                self.phase_selection.insert(self.phase);
+                self.audition = None;
+                self.mask_index = 0;
+                self.sub_mask = None;
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    RichText::new(&phase.name)
-                        .size(12.0)
-                        .color(crate::theme::secondary(ui.visuals())),
-                );
+                if ui.small_button("+ Phase").clicked() {
+                    self.add_phase(ui.ctx());
+                }
             });
         });
+        let old = self.photos[index].recipe.clone();
         egui::ScrollArea::vertical()
             .id_salt(("develop tool", self.tab))
             .drag_to_scroll(false)
@@ -1531,7 +2199,7 @@ impl Studio {
                     return;
                 }
                 if self.tab == 4 {
-                    frame_panel(ui, &mut self.photos[index].recipe);
+                    self.frame_panel(ui, index);
                     return;
                 }
                 if self.tab == 3 {
@@ -1541,6 +2209,7 @@ impl Studio {
                         &mut self.photos[index].recipe,
                         self.phase,
                         &mut self.place_effect,
+                        &self.icons,
                     );
                     return;
                 }
@@ -1549,7 +2218,7 @@ impl Studio {
                 match self.tab {
                     0 => {
                         if crate::raw::is_raw(&photo.path) {
-                            egui::CollapsingHeader::new("Camera RAW").show(ui, |ui| {
+                            develop_section(ui, &self.icons, "photo", "Camera RAW", false, |ui| {
                                 use crate::raw::Balance;
                                 let r = &mut photo.recipe.raw;
                                 ui.horizontal_wrapped(|ui| {
@@ -1586,6 +2255,7 @@ impl Studio {
                                     });
                             });
                         }
+                        section_title(ui, &self.icons, "light", "Tone");
                         slider(ui, "Exposure", &mut g.exposure, -4.0, 4.0);
                         slider(ui, "Contrast", &mut g.contrast, -100.0, 100.0);
                         slider(ui, "Highlights", &mut g.highlights, -100.0, 100.0);
@@ -1597,7 +2267,7 @@ impl Studio {
                             0.0,
                             100.0,
                         );
-                        egui::CollapsingHeader::new("Tone curve").show(ui, |ui| {
+                        develop_section(ui, &self.icons, "curve", "Tone curve", false, |ui| {
                             crate::tone_curve::graph(ui, &mut g.curve_points, &mut g.native_curve);
                         });
                     }
@@ -1606,16 +2276,25 @@ impl Studio {
                         self.color_panel.tabs(ui, "Basic");
                         match self.color_panel {
                             Panel::Basic => {
+                                section_title(ui, &self.icons, "sample", "White balance");
                                 slider(ui, "Temperature", &mut g.temperature, -100.0, 100.0);
                                 slider(ui, "Tint", &mut g.tint, -100.0, 100.0);
+                                section_title(ui, &self.icons, "color", "Color intensity");
                                 slider(ui, "Saturation", &mut g.saturation, -100.0, 100.0);
                                 slider(ui, "Vibrance", &mut g.vibrance, -100.0, 100.0);
                             }
-                            Panel::Grading => color_tools::grading_panel(ui, &mut g.color_tools),
-                            Panel::Mixer => color_tools::mixer_panel(ui, &mut g.color_tools),
+                            Panel::Grading => {
+                                section_title(ui, &self.icons, "color", "Color grading");
+                                color_tools::grading_panel(ui, &mut g.color_tools);
+                            }
+                            Panel::Mixer => {
+                                section_title(ui, &self.icons, "settings", "Color mixer");
+                                color_tools::mixer_panel(ui, &mut g.color_tools);
+                            }
                         }
                     }
                     2 => {
+                        section_title(ui, &self.icons, "detail", "Sharpness & texture");
                         slider(ui, "Sharpen", &mut g.sharpen, 0.0, 100.0);
                         slider(ui, "Clarity", &mut g.clarity, -100.0, 100.0);
                         slider(ui, "Texture", &mut g.texture, -100.0, 100.0);
@@ -1629,6 +2308,7 @@ impl Studio {
     }
 
     fn look_panel(&mut self, ui: &mut egui::Ui, index: usize) {
+        section_title(ui, &self.icons, "looks", "Film & custom looks");
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.custom_look_name)
@@ -1735,79 +2415,184 @@ impl Studio {
     }
 
     fn mask_panel(&mut self, ui: &mut egui::Ui, index: usize) {
+        use crate::masking::Combine;
+        let icons = &self.icons;
         let masks = &mut self.photos[index].recipe.phases[self.phase].masks;
-        ui.label("New mask");
-        ui.horizontal_wrapped(|ui| {
-            for kind in Kind::ALL {
-                if ui.button(kind.title()).clicked() {
-                    masks.push(Mask::new(kind));
-                    self.mask_index = masks.len() - 1;
-                    self.sub_mask = None;
+        ui.horizontal(|ui| {
+            section_title(ui, icons, "mask", "Masks");
+            ui.menu_button("+ New mask", |ui| {
+                for kind in Kind::ALL {
+                    if icon_action(ui, icons, mask_icon(kind), kind.title()).clicked() {
+                        let mut mask = Mask::new(kind);
+                        mask.name = format!("{} {}", kind.title(), masks.len() + 1);
+                        masks.push(mask);
+                        self.mask_index = masks.len() - 1;
+                        self.sub_mask = None;
+                        self.mask_erase = false;
+                        self.mask_overlay = true;
+                        ui.close_menu();
+                    }
                 }
-            }
+            });
         });
         if masks.is_empty() {
+            ui.weak("Create a mask to edit part of the photo.");
             return;
         }
         self.mask_index = self.mask_index.min(masks.len() - 1);
-        let previous = self.mask_index;
-        egui::ComboBox::from_id_salt("active mask")
-            .selected_text(&masks[self.mask_index].name)
-            .show_ui(ui, |ui| {
-                for (i, m) in masks.iter().enumerate() {
-                    ui.selectable_value(&mut self.mask_index, i, &m.name);
-                }
-            });
-        if previous != self.mask_index {
-            self.sub_mask = None;
+        let mut action = None;
+        self.sub_mask = self
+            .sub_mask
+            .filter(|&i| i < masks[self.mask_index].components.len());
+        for (i, mask) in masks.iter().enumerate() {
+            let label = if mask.name.trim().is_empty() {
+                mask.kind.title()
+            } else {
+                &mask.name
+            };
+            let populated = mask.has_shape()
+                || mask
+                    .components
+                    .iter()
+                    .any(|shape| shape.enabled && shape.has_shape());
+            let state = if !mask.enabled {
+                "Off"
+            } else if populated {
+                ""
+            } else {
+                "Empty"
+            };
+            if mask_row(ui, icons, mask.kind, label, state, self.mask_index == i) {
+                self.mask_index = i;
+                self.sub_mask = None;
+                self.mask_erase = false;
+            }
         }
-        if ui.button("Add inverted copy").clicked() {
-            let mut copy = masks[self.mask_index].clone();
-            copy.name.push_str(" · inverse");
-            copy.combined_invert = !copy.combined_invert;
-            masks.push(copy);
-            self.mask_index = masks.len() - 1;
-            self.sub_mask = None;
+        mask_card(ui, true, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let mask = &mut masks[self.mask_index];
+                if icon_text_button(ui, icons, "overlay", "Overlay", self.mask_overlay)
+                    .on_hover_text("Toggle mask coverage · O")
+                    .clicked()
+                {
+                    self.mask_overlay = !self.mask_overlay;
+                }
+                let state = if mask.enabled { "Enabled" } else { "Disabled" };
+                if icon_text_button(ui, icons, "power", state, mask.enabled).clicked() {
+                    mask.enabled = !mask.enabled;
+                }
+                if icon_text_button(ui, icons, "invert", "Invert", mask.combined_invert).clicked() {
+                    mask.combined_invert = !mask.combined_invert;
+                }
+                ui.menu_button("Options", |ui| {
+                    ui.label("Mask name");
+                    ui.text_edit_singleline(&mut mask.name);
+                    if ui.button("Duplicate and invert").clicked() {
+                        action = Some(true);
+                        ui.close_menu();
+                    }
+                    if ui.button("Remove mask").clicked() {
+                        action = Some(false);
+                        ui.close_menu();
+                    }
+                })
+                .response
+                .on_hover_text("Mask actions");
+            });
+        });
+        match action {
+            Some(true) => {
+                let mut copy = masks[self.mask_index].clone();
+                copy.name.push_str(" · inverse");
+                copy.combined_invert = !copy.combined_invert;
+                masks.push(copy);
+                self.mask_index = masks.len() - 1;
+                self.sub_mask = None;
+                self.mask_erase = false;
+            }
+            Some(false) => {
+                masks.remove(self.mask_index);
+                self.mask_index = self.mask_index.saturating_sub(1);
+                self.sub_mask = None;
+                return;
+            }
+            None => {}
         }
         let mask = &mut masks[self.mask_index];
-        egui::Frame::new()
-            .fill(ui.visuals().faint_bg_color)
-            .stroke(ui.visuals().window_stroke)
-            .corner_radius(9)
-            .inner_margin(8)
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut self.mask_overlay, "Overlay");
-                    ui.checkbox(&mut mask.enabled, "Enabled");
-                    ui.checkbox(&mut mask.combined_invert, "Invert");
-                });
-                ui.text_edit_singleline(&mut mask.name);
-                egui::CollapsingHeader::new("Sub masks").show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        for kind in Kind::ALL {
-                            if ui.small_button(kind.title()).clicked() {
-                                mask.components.push(Mask::new(kind));
-                                self.sub_mask = Some(mask.components.len() - 1);
-                            }
+        mask_card(ui, false, |ui| {
+            egui::CollapsingHeader::new(format!("Mask shapes · {}", 1 + mask.components.len()))
+                .id_salt(("mask components", self.mask_index))
+                .default_open(true)
+                .show(ui, |ui| {
+                    if mask_row(
+                        ui,
+                        icons,
+                        mask.kind,
+                        mask.kind.title(),
+                        "Base",
+                        self.sub_mask.is_none(),
+                    ) {
+                        self.sub_mask = None;
+                        self.mask_erase = false;
+                    }
+                    for (i, part) in mask.components.iter().enumerate() {
+                        let op = match part.combine {
+                            Combine::Add => "Add",
+                            Combine::Subtract => "Subtract",
+                            Combine::Intersect => "Intersect",
+                        };
+                        let status = if part.enabled { op } else { "Off" };
+                        if mask_row(
+                            ui,
+                            icons,
+                            part.kind,
+                            &format!("{} {}", part.kind.title(), i + 1),
+                            status,
+                            self.sub_mask == Some(i),
+                        ) {
+                            self.sub_mask = Some(i);
+                            self.mask_erase = false;
+                        }
+                    }
+                    ui.menu_button("+ Sub-mask", |ui| {
+                        for (combine, label) in [
+                            (Combine::Add, "Add"),
+                            (Combine::Subtract, "Subtract"),
+                            (Combine::Intersect, "Intersect"),
+                        ] {
+                            ui.menu_button(label, |ui| {
+                                for kind in Kind::ALL {
+                                    if icon_action(ui, icons, mask_icon(kind), kind.title())
+                                        .clicked()
+                                    {
+                                        mask.components.push(Mask {
+                                            combine,
+                                            ..Mask::new(kind)
+                                        });
+                                        self.sub_mask = Some(mask.components.len() - 1);
+                                        self.mask_erase = false;
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
                         }
                     });
-                    ui.selectable_value(&mut self.sub_mask, None, "Base shape");
-                    for (i, part) in mask.components.iter().enumerate() {
-                        ui.selectable_value(
-                            &mut self.sub_mask,
-                            Some(i),
-                            format!("{} · {}", i + 1, part.kind.title()),
-                        );
-                    }
                     if let Some(i) = self.sub_mask.filter(|i| *i < mask.components.len()) {
-                        let part = &mut mask.components[i];
                         ui.horizontal_wrapped(|ui| {
-                            use crate::masking::Combine;
-                            ui.selectable_value(&mut part.combine, Combine::Add, "Add");
-                            ui.selectable_value(&mut part.combine, Combine::Subtract, "Subtract");
-                            ui.selectable_value(&mut part.combine, Combine::Intersect, "Intersect");
-                            ui.checkbox(&mut part.enabled, "Enabled");
-                            if ui.small_button("Remove shape").clicked() {
+                            let part = &mut mask.components[i];
+                            if icon_text_button(
+                                ui,
+                                icons,
+                                "power",
+                                if part.enabled { "On" } else { "Off" },
+                                part.enabled,
+                            )
+                            .on_hover_text("Enable or disable this sub-mask")
+                            .clicked()
+                            {
+                                part.enabled = !part.enabled;
+                            }
+                            if icon_button(ui, icons, "trash", "Remove sub-mask").clicked() {
                                 self.sub_mask = None;
                             }
                         });
@@ -1816,47 +2601,105 @@ impl Studio {
                         }
                     }
                 });
-            });
+        });
         let shape = if let Some(part) = self.sub_mask.and_then(|i| mask.components.get_mut(i)) {
             part
         } else {
-            mask
+            &mut *mask
         };
-        ui.strong(shape.kind.title());
-        slider(ui, "Feather", &mut shape.feather, 0.0, 100.0);
-        match shape.kind {
-            Kind::Brush => {
-                ui.weak("Paint on the photo");
-                ui.checkbox(&mut self.mask_erase, "Erase brush");
-                ui.add(egui::Slider::new(&mut self.brush_size, 0.005..=0.25).text("Brush size"));
-            }
-            Kind::Color => {
-                let mut color = shape.color_bytes();
-                if ui.color_edit_button_srgb(&mut color).changed() {
-                    shape.color = format!("#{:02x}{:02x}{:02x}", color[0], color[1], color[2]);
+        ui.push_id((self.mask_index, self.sub_mask), |ui| {
+            mask_card(ui, false, |ui| {
+                section_title(ui, icons, mask_icon(shape.kind), shape.kind.title());
+                match shape.kind {
+                    Kind::Brush => {
+                        ui.horizontal(|ui| {
+                            if icon_text_button(ui, icons, "brush", "Paint", !self.mask_erase)
+                                .clicked()
+                            {
+                                self.mask_erase = false;
+                            }
+                            if icon_text_button(ui, icons, "erase", "Erase", self.mask_erase)
+                                .clicked()
+                            {
+                                self.mask_erase = true;
+                            }
+                        });
+                        let mut size = self.brush_size * 100.;
+                        slider(ui, "Brush size", &mut size, 0.5, 25.);
+                        self.brush_size = (size * 0.01).clamp(0.005, 0.25);
+                    }
+                    Kind::Color => {
+                        ui.horizontal(|ui| {
+                            let mut color = shape.color_bytes();
+                            if ui.color_edit_button_srgb(&mut color).changed() {
+                                shape.color =
+                                    format!("#{:02x}{:02x}{:02x}", color[0], color[1], color[2]);
+                            }
+                            ui.weak("Click the photo to sample");
+                        });
+                        slider(ui, "Tolerance", &mut shape.tolerance, 1., 100.);
+                    }
+                    Kind::Radial | Kind::Linear => {
+                        ui.weak("Drag to draw. Drag the center to move.");
+                        if shape.kind == Kind::Radial {
+                            slider(ui, "Angle", &mut shape.angle, -180., 180.);
+                        }
+                    }
                 }
-                slider(ui, "Tolerance", &mut shape.tolerance, 1.0, 100.0);
-            }
-            Kind::Radial => {
-                ui.weak("Drag on the photo to draw or move a handle");
-                slider(ui, "Angle", &mut shape.angle, -180.0, 180.0);
-            }
-            Kind::Linear => {
-                ui.weak("Drag on the photo to draw or move a handle");
-            }
+                slider(ui, "Feather", &mut shape.feather, 0., 100.);
+            });
+        });
+        mask_card(ui, false, |ui| {
+            section_title(ui, icons, "settings", "Local adjustments");
+            let g = &mut mask.adjustments;
+            slider(ui, "Exposure", &mut g.exposure, -4., 4.);
+            slider(ui, "Contrast", &mut g.contrast, -100., 100.);
+            slider(ui, "Highlights", &mut g.highlights, -100., 100.);
+            slider(ui, "Shadows", &mut g.shadows, -100., 100.);
+            egui::CollapsingHeader::new("Local color").show(ui, |ui| {
+                section_title(ui, icons, "color", "Color balance");
+                slider(ui, "Temperature", &mut g.temperature, -100., 100.);
+                slider(ui, "Tint", &mut g.tint, -100., 100.);
+                slider(ui, "Saturation", &mut g.saturation, -100., 100.);
+            });
+        });
+    }
+
+    fn update_mask_overlay(&mut self, index: usize, ctx: &egui::Context) {
+        if !self.mask_overlay || self.mask_drag_old.is_some() {
+            return;
         }
-        ui.separator();
-        ui.strong("Local adjustments");
-        let g = &mut masks[self.mask_index].adjustments;
-        slider(ui, "Exposure", &mut g.exposure, -4.0, 4.0);
-        slider(ui, "Contrast", &mut g.contrast, -100.0, 100.0);
-        slider(ui, "Temperature", &mut g.temperature, -100.0, 100.0);
-        slider(ui, "Saturation", &mut g.saturation, -100.0, 100.0);
-        if ui.button("Remove mask").clicked() {
-            masks.remove(self.mask_index);
-            self.mask_index = 0;
-            self.sub_mask = None;
+        let photo = &self.photos[index];
+        let Some(mask) = photo.recipe.phases[self.phase].masks.get(self.mask_index) else {
+            self.mask_overlay_key = None;
+            self.mask_overlay_texture = None;
+            return;
+        };
+        if self
+            .mask_overlay_key
+            .as_ref()
+            .is_some_and(|(path, raw, previous)| {
+                *path == photo.path && *raw == photo.recipe.raw && previous.same_selection(mask)
+            })
+        {
+            return;
         }
+        let key = (photo.path.clone(), photo.recipe.raw, mask.clone());
+        self.mask_overlay_request += 1;
+        self.mask_overlay_texture = None;
+        self.mask_overlay_worker.submit(PreviewJob {
+            id: self.mask_overlay_request,
+            path: key.0.clone(),
+            recipe: Recipe {
+                raw: key.1,
+                ..Default::default()
+            },
+            edge: 480,
+            overlay: Some(key.2.clone()),
+            ..Default::default()
+        });
+        self.mask_overlay_key = Some(key);
+        ctx.request_repaint();
     }
 
     fn mask_canvas(
@@ -1867,21 +2710,42 @@ impl Studio {
         painter: &egui::Painter,
         ctx: &egui::Context,
     ) {
-        if self.tab != 6 || self.before {
+        if self.tab != 6 || self.before || self.history_preview.is_some() {
             return;
         }
-        let recipe = &mut self.photos[index].recipe;
-        if recipe.rotation % 4 != 0 || recipe.flip || recipe.ratio > 0.0 || recipe.border > 0.0 {
+        let recipe = &self.photos[index].recipe;
+        let editing = recipe.phases[self.phase]
+            .masks
+            .get(self.mask_index)
+            .is_some();
+        if !editing {
             return;
         }
-        let old = recipe.clone();
-        let Some(mask) = recipe.phases[self.phase].masks.get_mut(self.mask_index) else {
+        if recipe.has_frame() {
+            painter.text(
+                area.left_top() + Vec2::splat(12.),
+                Align2::LEFT_TOP,
+                "Mask editing · Full photo",
+                egui::FontId::proportional(13.),
+                Color32::WHITE,
+            );
+        }
+        if self.preview_has_frame {
             return;
-        };
-        let shape = if let Some(part) = self.sub_mask.and_then(|i| mask.components.get_mut(i)) {
-            part
-        } else {
-            mask
+        }
+
+        self.update_mask_overlay(index, ctx);
+        if self.mask_overlay
+            && let Some(tex) = &self.mask_overlay_texture
+        {
+            painter.image(tex.id(), area, unit_rect(), Color32::WHITE);
+        }
+        let navigating = ctx.input(|i| i.modifiers.ctrl || i.key_down(Key::Space));
+        let start = response.drag_started() || response.clicked();
+        let point = response.interact_pointer_pos();
+        let normalized = |p: egui::Pos2| Point {
+            x: ((p.x - area.left()) / area.width()).clamp(0., 1.),
+            y: ((p.y - area.top()) / area.height()).clamp(0., 1.),
         };
         let project = |p: Point| {
             egui::pos2(
@@ -1889,85 +2753,194 @@ impl Studio {
                 area.top() + p.y * area.height(),
             )
         };
-        let paint = response
-            .interact_pointer_pos()
-            .filter(|p| area.contains(*p));
-        if let Some(p) = paint {
-            let point = Point {
-                x: (p.x - area.left()) / area.width(),
-                y: (p.y - area.top()) / area.height(),
-            };
-            if response.drag_started() || response.clicked() {
-                if shape.kind == Kind::Brush {
-                    shape.strokes.push(Stroke {
-                        points: vec![point],
-                        size: self.brush_size,
-                        erase: self.mask_erase,
-                    });
-                }
-                if matches!(shape.kind, Kind::Linear | Kind::Radial) {
-                    self.mask_handle = if shape.start.is_some_and(|a| project(a).distance(p) < 13.0)
-                    {
-                        1
-                    } else {
-                        2
-                    };
-                    if self.mask_handle == 2
-                        && !shape.end.is_some_and(|b| project(b).distance(p) < 13.0)
-                    {
-                        shape.start = Some(point);
-                        shape.end = Some(point);
+        if !navigating && start && point.is_some_and(|p| area.contains(p)) {
+            self.mask_drag_old = Some(self.photos[index].recipe.clone());
+        }
+        let photo = &mut self.photos[index];
+        let recipe = &mut photo.recipe;
+        let mask = &mut recipe.phases[self.phase].masks[self.mask_index];
+        let shape = match self.sub_mask {
+            Some(i) if i < mask.components.len() => &mut mask.components[i],
+            _ => mask,
+        };
+        if let Some(p) = point
+            && self.mask_drag_old.is_some()
+            && !navigating
+        {
+            let at = normalized(p);
+            if start {
+                self.mask_drag_shape = shape.start.zip(shape.end);
+                match shape.kind {
+                    Kind::Brush => {
+                        let origin = ctx
+                            .input(|i| i.pointer.press_origin())
+                            .filter(|p| area.contains(*p))
+                            .unwrap_or(p);
+                        shape.strokes.push(Stroke {
+                            points: vec![normalized(origin)],
+                            size: self.brush_size,
+                            erase: self.mask_erase,
+                        });
                     }
+                    Kind::Color if response.clicked() => {
+                        if let Some(source) = self.sources.existing_decode(&photo.path, recipe.raw)
+                        {
+                            use image::GenericImageView;
+                            let x = (at.x * source.width() as f32) as u32;
+                            let y = (at.y * source.height() as f32) as u32;
+                            let [r, g, b, _] = source
+                                .get_pixel(x.min(source.width() - 1), y.min(source.height() - 1))
+                                .0;
+                            shape.color = format!("#{r:02x}{g:02x}{b:02x}");
+                        }
+                    }
+                    Kind::Linear | Kind::Radial if response.drag_started() => {
+                        let origin = ctx.input(|i| i.pointer.press_origin()).unwrap_or(p);
+                        self.mask_handle =
+                            if shape
+                                .start
+                                .is_some_and(|a| project(a).distance(origin) < 11.)
+                            {
+                                1
+                            } else if shape.end.is_some_and(|b| {
+                                radial_tip(shape, area, project)
+                                    .unwrap_or_else(|| project(b))
+                                    .distance(origin)
+                                    < 11.
+                            }) {
+                                2
+                            } else if shape.start.zip(shape.end).is_some_and(|(a, b)| {
+                                project(midpoint(a, b)).distance(origin) < 14.
+                            }) {
+                                3
+                            } else {
+                                shape.start = Some(normalized(origin));
+                                shape.end = Some(at);
+                                2
+                            };
+                    }
+                    _ => {}
                 }
             }
             if response.dragged() {
                 match shape.kind {
                     Kind::Brush => {
-                        if let Some(stroke) = shape.strokes.last_mut() {
-                            if stroke.points.last().copied() != Some(point) {
-                                stroke.points.push(point);
+                        if let Some(stroke) = shape.strokes.last_mut()
+                            && stroke
+                                .points
+                                .last()
+                                .is_none_or(|old| project(*old).distance(p) >= 1.5)
+                        {
+                            stroke.points.push(at);
+                        }
+                    }
+                    Kind::Linear | Kind::Radial => match self.mask_handle {
+                        1 if shape.kind == Kind::Linear => shape.start = Some(at),
+                        1 | 3 => {
+                            if let Some((a, b)) = self.mask_drag_shape {
+                                let origin = ctx.input(|i| i.pointer.press_origin()).unwrap_or(p);
+                                let origin = normalized(origin);
+                                let dx = (at.x - origin.x).clamp(-a.x.min(b.x), 1. - a.x.max(b.x));
+                                let dy = (at.y - origin.y).clamp(-a.y.min(b.y), 1. - a.y.max(b.y));
+                                shape.start = Some(Point {
+                                    x: a.x + dx,
+                                    y: a.y + dy,
+                                });
+                                shape.end = Some(Point {
+                                    x: b.x + dx,
+                                    y: b.y + dy,
+                                });
                             }
                         }
-                    }
-                    Kind::Linear | Kind::Radial => {
-                        if self.mask_handle == 1 {
-                            shape.start = Some(point);
-                        } else {
-                            shape.end = Some(point);
+                        2 => {
+                            if shape.kind == Kind::Radial
+                                && let Some(a) = shape.start
+                            {
+                                let delta = p - project(a);
+                                let (sin, cos) = shape.angle.to_radians().sin_cos();
+                                shape.end = Some(Point {
+                                    x: a.x + (delta.x * cos + delta.y * sin) / area.width(),
+                                    y: a.y + (-delta.x * sin + delta.y * cos) / area.height(),
+                                });
+                            } else {
+                                shape.end = Some(at);
+                            }
                         }
-                    }
+                        _ => {}
+                    },
                     Kind::Color => {}
                 }
             }
         }
-        if self.mask_overlay {
-            let ink = Color32::from_rgb(255, 113, 166);
+        if !navigating {
+            let ink = Color32::from_rgb(255, 133, 178);
             if let Some((a, b)) = shape.start.zip(shape.end) {
-                let (a, b) = (project(a), project(b));
+                let (center, tip) = (
+                    project(a),
+                    radial_tip(shape, area, project).unwrap_or_else(|| project(b)),
+                );
                 if shape.kind == Kind::Radial {
-                    painter.add(egui::Shape::ellipse_stroke(
-                        a,
-                        (b - a).abs(),
+                    let radii = (project(b) - center).abs();
+                    let (sin, cos) = shape.angle.to_radians().sin_cos();
+                    let path = (0..=64)
+                        .map(|i| {
+                            let theta = i as f32 * std::f32::consts::TAU / 64.;
+                            let (x, y) = (theta.cos() * radii.x, theta.sin() * radii.y);
+                            center + Vec2::new(x * cos - y * sin, x * sin + y * cos)
+                        })
+                        .collect();
+                    painter.add(egui::Shape::line(path, egui::Stroke::new(1.25_f32, ink)));
+                } else {
+                    painter.line_segment([center, tip], egui::Stroke::new(1.25_f32, ink));
+                    painter.circle_stroke(
+                        project(midpoint(a, b)),
+                        5.,
                         egui::Stroke::new(1.5_f32, ink),
-                    ));
+                    );
                 }
-                painter.line_segment([a, b], egui::Stroke::new(1.5_f32, ink));
-                for p in [a, b] {
-                    painter.circle_filled(p, 4.0, ink);
+                for p in [center, tip] {
+                    painter.circle_filled(p, 4., ink);
+                    painter.circle_stroke(p, 5., egui::Stroke::new(1.0_f32, Color32::BLACK));
                 }
             }
-            for stroke in &shape.strokes {
-                for p in &stroke.points {
-                    painter.circle_stroke(
-                        project(*p),
-                        stroke.size * area.width().min(area.height()),
-                        egui::Stroke::new(1.0_f32, ink),
-                    );
+            if shape.kind == Kind::Brush
+                && let Some(p) = response.hover_pos().filter(|p| area.contains(*p))
+            {
+                let radius = self.brush_size * area.width().min(area.height());
+                painter.circle_stroke(p, radius, egui::Stroke::new(1.4_f32, ink));
+                painter.circle_stroke(
+                    p,
+                    (radius * (1. - shape.feather * 0.01)).max(1.),
+                    egui::Stroke::new(1.0_f32, Color32::WHITE),
+                );
+                if self.mask_overlay
+                    && self.mask_drag_old.is_some()
+                    && let Some(stroke) = shape.strokes.last()
+                {
+                    let marks: Vec<_> = stroke.points.iter().map(|p| project(*p)).collect();
+                    let tint = if stroke.erase {
+                        Color32::from_white_alpha(55)
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 75, 135, 95)
+                    };
+                    if marks.len() > 1 {
+                        painter.add(egui::Shape::line(
+                            marks,
+                            egui::Stroke::new(radius * 2., tint),
+                        ));
+                    }
+                    painter.circle_filled(p, radius, tint);
                 }
             }
         }
-        if *recipe != old {
-            self.edit(old, ctx);
+        if !ctx.input(|i| i.pointer.primary_down())
+            && let Some(old) = self.mask_drag_old.take()
+        {
+            self.mask_drag_shape = None;
+            self.mask_handle = 0;
+            if *recipe != old {
+                self.edit(old, ctx);
+            }
         }
     }
 
@@ -2350,6 +3323,8 @@ impl Studio {
             return;
         }
         self.project = project;
+        self.reference = None;
+        self.survey = false;
         self.batch_targets.clear();
         self.compare_with = None;
         self.compare_original = false;
@@ -2367,6 +3342,8 @@ impl Studio {
             } else {
                 self.remember();
                 self.selected = None;
+                self.request += 1;
+                self.preview.invalidate(self.request);
                 self.texture = None;
             }
         }
@@ -2642,7 +3619,7 @@ impl Studio {
                         }
                     },
                 );
-                self.snapshot_menu(ui, index, &key);
+                self.history_menu(ui, index, &key);
             });
         });
         ui.horizontal_wrapped(|ui| {
@@ -2665,6 +3642,22 @@ impl Studio {
             ui.toggle_value(&mut self.maximum_preview, "Max detail")
                 .on_hover_text(format!("Use source detail where the display allows. Dragging uses a fast preview.{detail_status}"));
         });
+        if let Some(recipe) = self.history_preview.clone() {
+            ui.horizontal(|ui| {
+                ui.label("History preview");
+                if crate::theme::primary(ui, "Restore as new edit").clicked() {
+                    self.history_preview = None;
+                    let old = std::mem::replace(&mut self.photos[index].recipe, recipe);
+                    self.phase = self
+                        .phase
+                        .min(self.photos[index].recipe.phases.len().saturating_sub(1));
+                    self.finish_edit_action(old, ui.ctx());
+                }
+                if ui.button("Return to current").clicked() {
+                    self.history_preview = None;
+                }
+            });
+        }
         if let Some(look) = self.audition.clone() {
             ui.horizontal(|ui| {
                 ui.label(format!("Preview · {}", look.name));
@@ -2682,6 +3675,11 @@ impl Studio {
         }
         let (area, response) =
             ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+        let cropping = self.tab == 4
+            && self.crop_editor.is_some()
+            && self.history_preview.is_none()
+            && !self.before;
+        let navigating = ui.input(|i| i.modifiers.ctrl || i.key_down(Key::Space));
         let painter = ui.painter().with_clip_rect(area);
         painter.rect(
             area,
@@ -2690,7 +3688,7 @@ impl Studio {
             ui.visuals().window_stroke,
             egui::StrokeKind::Inside,
         );
-        if response.double_clicked() {
+        if response.double_clicked() && self.tab != 6 && !cropping {
             self.zoom = if self.zoom > 1.0 { 1.0 } else { 2.0 };
             self.pan = Vec2::ZERO;
         }
@@ -2709,7 +3707,15 @@ impl Studio {
                 }
             }
         }
-        if self.zoom > 1.0 && response.dragged() && self.tab != 6 {
+        if self.zoom > 1.0
+            && response.dragged()
+            && ((!cropping && self.tab != 6)
+                || (navigating
+                    && self
+                        .crop_editor
+                        .as_ref()
+                        .is_none_or(|editor| editor.drag.is_none())))
+        {
             self.pan += ui.input(|i| i.pointer.delta());
         }
         if let Some(tex) = &self.texture {
@@ -2722,6 +3728,12 @@ impl Studio {
             let image_area = egui::Rect::from_center_size(area.center() + self.pan, size * scale);
             painter.image(tex.id(), image_area, unit_rect(), Color32::WHITE);
             self.mask_canvas(index, image_area, &response, &painter, ui.ctx());
+            if cropping && self.preview_crop_source {
+                self.crop_editor
+                    .as_mut()
+                    .unwrap()
+                    .canvas(image_area, &response, &painter, navigating);
+            }
             if self.tab == 3
                 && self.effect_category == 2
                 && let Some(bokeh) = self.place_effect
@@ -2762,16 +3774,118 @@ impl Studio {
                     self.edit(old, ui.ctx());
                 }
             }
-        } else {
-            painter.text(
-                area.center(),
-                Align2::CENTER_CENTER,
-                "Preparing preview…",
-                egui::FontId::proportional(15.0),
-                crate::theme::secondary(ui.visuals()),
-            );
         }
-        self.schedule(ui.ctx(), area.width().max(area.height()));
+        self.schedule(ui.ctx(), area.width().max(area.height()), true, cropping);
+        if self.texture.is_none() || self.preview_failed || self.preview_pending {
+            let empty = self.texture.is_none();
+            let delay = Duration::from_millis(280);
+            if empty || self.preview_failed || self.preview_at.elapsed() >= delay {
+                preview_status(ui, &painter, area, empty, self.preview_failed);
+            } else {
+                ui.ctx()
+                    .request_repaint_after(delay.saturating_sub(self.preview_at.elapsed()));
+            }
+        }
+    }
+
+    fn frame_panel(&mut self, ui: &mut egui::Ui, index: usize) {
+        section_title(ui, &self.icons, "zoom", "Preview zoom");
+        ui.horizontal(|ui| {
+            if icon_action(ui, &self.icons, "focus", "Fit").clicked() {
+                self.zoom = 1.;
+                self.pan = Vec2::ZERO;
+            }
+            ui.add(
+                egui::Slider::new(&mut self.zoom, 1.0..=8.0)
+                    .logarithmic(true)
+                    .custom_formatter(|v, _| format!("{v:.1}×")),
+            );
+        });
+        if self.zoom <= 1. {
+            self.pan = Vec2::ZERO;
+        }
+        ui.weak("Ctrl or Space + wheel to zoom. Hold either to pan.");
+        ui.separator();
+        section_title(ui, &self.icons, "frame", "Crop & orient");
+        let recipe = &mut self.photos[index].recipe;
+        if let Some(editor) = &mut self.crop_editor {
+            ui.weak("Draw on the photo. Drag an edge or corner to resize, or drag inside to move.");
+            if ui.small_button("Draw new crop").clicked() {
+                editor.draft = None;
+                editor.drag = None;
+            }
+            let draft = editor.draft.filter(|_| editor.drag.is_none());
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(draft.is_some(), egui::Button::new("Apply crop"))
+                    .clicked()
+                {
+                    recipe.crop = draft.filter(|crop| *crop != Crop::FULL);
+                    recipe.ratio = 0.;
+                    self.crop_editor = None;
+                    self.zoom = 1.;
+                    self.pan = Vec2::ZERO;
+                }
+                if ui.button("Cancel").clicked() {
+                    self.crop_editor = None;
+                }
+            });
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            if icon_action(ui, &self.icons, "rotate", "Rotate 90°").clicked() {
+                recipe.rotation = (recipe.rotation + 1) % 4;
+                recipe.crop = recipe.crop.map(|crop| {
+                    if recipe.flip {
+                        crop.rotated().rotated().rotated()
+                    } else {
+                        crop.rotated()
+                    }
+                });
+            }
+            if icon_text_button(ui, &self.icons, "flip", "Flip", recipe.flip).clicked() {
+                recipe.flip = !recipe.flip;
+                recipe.crop = recipe.crop.map(Crop::flipped);
+            }
+        });
+        if icon_text_button(ui, &self.icons, "frame", "Free crop", recipe.crop.is_some()).clicked()
+        {
+            self.before = false;
+            self.history_preview = None;
+            self.audition = None;
+            if self.reference.is_some() || self.compare_with.is_some() || self.compare_original {
+                self.reference = None;
+                self.compare_with = None;
+                self.compare_original = false;
+            }
+            self.crop_editor = Some(CropEditor {
+                draft: recipe.crop,
+                drag: None,
+            });
+            self.zoom = 1.;
+            self.pan = Vec2::ZERO;
+        }
+        ui.horizontal_wrapped(|ui| {
+            for (label, ratio) in [
+                ("Original", 0.0),
+                ("Square", 1.0),
+                ("4:5", 0.8),
+                ("3:2", 1.5),
+                ("9:16", 9.0 / 16.0),
+                ("16:9", 16.0 / 9.0),
+            ] {
+                if ui
+                    .selectable_label(recipe.crop.is_none() && recipe.ratio == ratio, label)
+                    .clicked()
+                {
+                    recipe.ratio = ratio;
+                    recipe.crop = None;
+                }
+            }
+        });
+        ui.separator();
+        section_title(ui, &self.icons, "photo", "Border");
+        slider(ui, "White border", &mut recipe.border, 0., 15.);
     }
 
     fn export_controls(&mut self, ui: &mut egui::Ui) -> bool {
@@ -2976,6 +4090,7 @@ impl Studio {
                 stop.clone(),
                 tx,
                 ctx.clone(),
+                self.sources.clone(),
             );
             self.export = Some((stop, rx));
         }
@@ -3054,6 +4169,15 @@ impl Studio {
                 self.show_export = false;
                 return;
             }
+            if self.crop_editor.take().is_some() {
+                return;
+            }
+            if self.history_preview.take().is_some()
+                || self.reference.take().is_some()
+                || std::mem::take(&mut self.survey)
+            {
+                return;
+            }
             if self.compare_original || self.compare_with.is_some() {
                 self.compare_original = false;
                 self.compare_with = None;
@@ -3068,6 +4192,10 @@ impl Studio {
             }
         }
         if ctx.wants_keyboard_input() {
+            return;
+        }
+        if self.tab == 6 && ctx.input(|i| i.modifiers.is_none() && i.key_pressed(Key::O)) {
+            self.mask_overlay = !self.mask_overlay;
             return;
         }
         let modifiers = ctx.input(|i| {
@@ -3128,6 +4256,7 @@ impl Studio {
             if shift && pressed(Key::F) {
                 self.focus_view = false;
                 self.gallery_focus = true;
+                self.gallery_open = true;
             }
             if shift && pressed(Key::K) {
                 if let Some(i) = self.selected {
@@ -3311,7 +4440,17 @@ impl eframe::App for Studio {
         self.poll_installed_session(ctx);
         self.drain(ctx);
         self.shortcuts(ctx);
+        if self.tab != 4 || self.selected.is_none() {
+            self.crop_editor = None;
+        }
         if !ctx.input(|i| i.pointer.primary_down()) {
+            if let Some(old) = self.mask_drag_old.take() {
+                self.mask_drag_shape = None;
+                self.mask_handle = 0;
+                if self.selected.is_some_and(|i| self.photos[i].recipe != old) {
+                    self.edit(old, ctx);
+                }
+            }
             self.settle_history();
         }
         if let Some(at) = self.save_at {
@@ -3362,24 +4501,49 @@ impl eframe::App for Studio {
                         self.settings_tab = SettingsTab::Projects;
                         self.show_settings = true;
                     }
-                    let reviewing = self.compare_original || self.compare_with.is_some();
+                    if ui.selectable_label(self.gallery_open, "Gallery").clicked() {
+                        self.gallery_open = !self.gallery_open;
+                    }
+                    let reviewing =
+                        self.compare_original || self.compare_with.is_some() || self.survey;
                     if ui.selectable_label(!reviewing, "Edit").clicked() {
                         self.compare_original = false;
                         self.compare_with = None;
+                        self.survey = false;
+                        self.reference = None;
                     }
-                    if ui
-                        .add_enabled(
-                            self.selected.is_some(),
-                            egui::Button::new("Review").selected(reviewing),
-                        )
-                        .on_hover_text("Compare photos or view before and after side by side")
-                        .clicked()
-                        && !reviewing
-                        && let Some(index) = self.selected
-                    {
-                        self.compare_original = true;
-                        self.refresh_comparison(index, true, ctx);
-                    }
+                    ui.menu_button("Review", |ui| {
+                        if ui
+                            .add_enabled(
+                                self.selected.is_some(),
+                                egui::Button::new("Before / after"),
+                            )
+                            .clicked()
+                            && let Some(index) = self.selected
+                        {
+                            self.survey = false;
+                            self.reference = None;
+                            self.compare_with = None;
+                            self.compare_original = true;
+                            self.refresh_comparison(index, true, ctx);
+                            ui.close_menu();
+                        }
+                        if ui
+                            .add_enabled(
+                                self.selected.is_some(),
+                                egui::Button::new("Pin current photo"),
+                            )
+                            .clicked()
+                            && let Some(index) = self.selected
+                        {
+                            self.pin_reference(index, ctx);
+                            ui.close_menu();
+                        }
+                        if ui.button("Survey selection").clicked() {
+                            self.start_survey();
+                            ui.close_menu();
+                        }
+                    });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let export = if self.store.queue.is_empty() {
                             "Export".into()
@@ -3443,34 +4607,65 @@ impl eframe::App for Studio {
                     });
                 });
         }
-        let reviewing = self.compare_original || self.compare_with.is_some();
-        if !self.focus_view {
+        let reviewing = self.compare_original || self.compare_with.is_some() || self.survey;
+        if !self.focus_view && self.gallery_open {
             egui::SidePanel::left("studio gallery")
                 .resizable(true)
-                .default_width(222.0)
+                .default_width(202.0)
                 .width_range(185.0..=385.0)
                 .frame(crate::theme::panel(ctx, 12, 12))
                 .show(ctx, |ui| self.gallery(ui));
         }
+        if !self.focus_view {
+            egui::TopBottomPanel::bottom("compact photo strip")
+                .frame(crate::theme::panel(ctx, 10, 4))
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.selectable_label(self.phases_open, "Phases").clicked() {
+                            self.phases_open = !self.phases_open;
+                        }
+                        if self.selected.is_some() {
+                            ui.menu_button("Batch", |ui| {
+                                if ui.button("Sync edits…").clicked() {
+                                    self.batch_open = true;
+                                    ui.close_menu();
+                                }
+                                if ui.button("Match exposure…").clicked() {
+                                    self.exposure_open = true;
+                                    ui.close_menu();
+                                }
+                            });
+                        }
+                        self.filmstrip(ui);
+                    });
+                });
+        }
         if !self.focus_view && !reviewing {
             egui::SidePanel::right("studio develop")
                 .resizable(true)
-                .default_width(306.0)
+                .default_width(288.0)
                 .width_range(250.0..=435.0)
                 .frame(crate::theme::panel(ctx, 14, 12))
                 .show(ctx, |ui| self.develop(ui));
-            egui::TopBottomPanel::bottom("phases panel")
-                .frame(crate::theme::panel(ctx, 12, 8))
-                .show(ctx, |ui| self.phases(ui));
+            if self.phases_open {
+                egui::TopBottomPanel::bottom("phases panel")
+                    .frame(crate::theme::panel(ctx, 12, 8))
+                    .show(ctx, |ui| self.phases(ui));
+            }
         }
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
                     .fill(ctx.style().visuals.extreme_bg_color)
-                    .inner_margin(egui::Margin::same(10)),
+                    .inner_margin(egui::Margin::same(6)),
             )
             .show(ctx, |ui| {
-                if (self.compare_original || self.compare_with.is_some()) && self.selected.is_some()
+                if self.survey {
+                    self.survey_view(ui);
+                } else if (self.reference.is_some()
+                    || self.compare_original
+                    || self.compare_with.is_some())
+                    && self.selected.is_some()
                 {
                     self.compare_canvas(ui);
                 } else {
@@ -3479,6 +4674,12 @@ impl eframe::App for Studio {
             });
         if self.batch_open {
             self.batch_dialog(ctx);
+        }
+        if self.exposure_open {
+            self.match_dialog(ctx);
+        }
+        if self.collection_open {
+            self.collections_dialog(ctx);
         }
         if self.show_export {
             self.export_dialog(ctx);
@@ -3496,6 +4697,28 @@ impl Drop for Studio {
             self.save();
         }
     }
+}
+
+fn midpoint(a: Point, b: Point) -> Point {
+    Point {
+        x: (a.x + b.x) * 0.5,
+        y: (a.y + b.y) * 0.5,
+    }
+}
+
+fn radial_tip(
+    shape: &Mask,
+    area: egui::Rect,
+    project: impl Fn(Point) -> egui::Pos2,
+) -> Option<egui::Pos2> {
+    if shape.kind != Kind::Radial {
+        return None;
+    }
+    let (a, b) = shape.start.zip(shape.end)?;
+    let (sin, cos) = shape.angle.to_radians().sin_cos();
+    let x = (b.x - a.x) * area.width();
+    let y = (b.y - a.y) * area.height();
+    Some(project(a) + Vec2::new(x * cos - y * sin, x * sin + y * cos))
 }
 
 fn phase_connector(ui: &mut egui::Ui) {
@@ -3525,6 +4748,26 @@ fn studio_icons(ctx: &egui::Context, light: bool) -> HashMap<&'static str, Textu
             ("settings", "", [230, 192, 136]),
             ("focus", "", [168, 164, 154]),
             ("reset", "", [229, 153, 117]),
+            ("zoom", "", [124, 175, 247]),
+            ("rotate", "", [229, 153, 117]),
+            ("flip", "", [180, 152, 240]),
+            ("photo", "", [124, 175, 247]),
+            ("curve", "", [239, 172, 91]),
+            ("brush", "", [110, 203, 178]),
+            ("gradient", "", [124, 175, 247]),
+            ("radial", "", [180, 152, 240]),
+            ("sample", "", [239, 172, 91]),
+            ("overlay", "", [232, 133, 168]),
+            ("invert", "", [180, 152, 240]),
+            ("power", "", [110, 203, 178]),
+            ("erase", "", [229, 153, 117]),
+            ("trash", "", [232, 133, 168]),
+            ("prism", "", [180, 152, 240]),
+            ("grain", "", [180, 152, 240]),
+            ("motion", "", [124, 175, 247]),
+            ("lens", "", [124, 175, 247]),
+            ("bokeh", "", [180, 152, 240]),
+            ("double", "", [180, 152, 240]),
         ])
         .filter_map(|(key, _, dark)| {
             Some((
@@ -3601,27 +4844,357 @@ pub(crate) fn slider(ui: &mut egui::Ui, label: &str, value: &mut f32, min: f32, 
     });
 }
 
-fn frame_panel(ui: &mut egui::Ui, recipe: &mut Recipe) {
-    ui.horizontal(|ui| {
-        if ui.button("Rotate 90°").clicked() {
-            recipe.rotation = (recipe.rotation + 1) % 4;
+impl CropEditor {
+    fn canvas(
+        &mut self,
+        area: egui::Rect,
+        response: &egui::Response,
+        painter: &egui::Painter,
+        navigating: bool,
+    ) {
+        let screen = |crop: Crop| {
+            egui::Rect::from_min_max(
+                area.min + Vec2::new(crop.left, crop.top) * area.size(),
+                area.min + Vec2::new(crop.right, crop.bottom) * area.size(),
+            )
+        };
+        let normalize =
+            |p: egui::Pos2| ((p - area.min) / area.size()).clamp(Vec2::ZERO, Vec2::splat(1.));
+        let handle_at = |p: egui::Pos2, crop: Crop| {
+            let rect = screen(crop);
+            let axis = |v: f32, low: f32, high: f32| -> i8 {
+                if (v - low).abs() <= 9. && (v - low).abs() <= (v - high).abs() {
+                    -1
+                } else if (v - high).abs() <= 9. {
+                    1
+                } else {
+                    0
+                }
+            };
+            if rect.expand(9.).contains(p) {
+                let x = axis(p.x, rect.left(), rect.right());
+                let y = axis(p.y, rect.top(), rect.bottom());
+                if x != 0 || y != 0 {
+                    return CropHandle::Resize(x, y);
+                }
+                if rect.contains(p) {
+                    return CropHandle::Move;
+                }
+            }
+            CropHandle::Draw
+        };
+        if !navigating
+            && response.drag_started()
+            && let Some(start) = response.ctx.input(|i| i.pointer.press_origin())
+            && area.expand(9.).contains(start)
+        {
+            let handle = self
+                .draft
+                .map_or(CropHandle::Draw, |crop| handle_at(start, crop));
+            self.drag = Some((start, self.draft.unwrap_or(Crop::FULL), handle));
         }
-        ui.toggle_value(&mut recipe.flip, "Flip");
-    });
-    ui.label("Centered crop");
-    ui.horizontal_wrapped(|ui| {
-        for (label, ratio) in [
-            ("Original", 0.0),
-            ("Square", 1.0),
-            ("4:5", 0.8),
-            ("3:2", 1.5),
-            ("9:16", 9.0 / 16.0),
-            ("16:9", 16.0 / 9.0),
+        if let Some((start, original, handle)) = self.drag {
+            if let Some(pos) = response.interact_pointer_pos() {
+                let origin = normalize(start);
+                let current = normalize(pos);
+                let delta = current - origin;
+                let mut crop = original;
+                let min =
+                    (Vec2::splat(8.) / area.size()).clamp(Vec2::splat(0.005), Vec2::splat(0.2));
+                match handle {
+                    CropHandle::Draw => {
+                        if delta.x.abs() >= min.x && delta.y.abs() >= min.y {
+                            crop = Crop {
+                                left: origin.x.min(current.x),
+                                right: origin.x.max(current.x),
+                                top: origin.y.min(current.y),
+                                bottom: origin.y.max(current.y),
+                            };
+                            self.draft = Some(crop);
+                        }
+                    }
+                    CropHandle::Move => {
+                        let x = delta.x.clamp(-crop.left, (1. - crop.right).max(-crop.left));
+                        let y = delta.y.clamp(-crop.top, (1. - crop.bottom).max(-crop.top));
+                        crop.left += x;
+                        crop.right += x;
+                        crop.top += y;
+                        crop.bottom += y;
+                        self.draft = Some(crop);
+                    }
+                    CropHandle::Resize(x, y) => {
+                        if x < 0 {
+                            crop.left =
+                                (crop.left + delta.x).clamp(0., (crop.right - min.x).max(0.));
+                        }
+                        if x > 0 {
+                            crop.right =
+                                (crop.right + delta.x).clamp((crop.left + min.x).min(1.), 1.);
+                        }
+                        if y < 0 {
+                            crop.top =
+                                (crop.top + delta.y).clamp(0., (crop.bottom - min.y).max(0.));
+                        }
+                        if y > 0 {
+                            crop.bottom =
+                                (crop.bottom + delta.y).clamp((crop.top + min.y).min(1.), 1.);
+                        }
+                        self.draft = Some(crop);
+                    }
+                }
+            }
+            if !response.ctx.input(|i| i.pointer.primary_down()) {
+                self.drag = None;
+            }
+        }
+        if !navigating
+            && let Some(pos) = response
+                .hover_pos()
+                .filter(|pos| area.expand(9.).contains(*pos))
+        {
+            let cursor = match self
+                .draft
+                .map_or(CropHandle::Draw, |crop| handle_at(pos, crop))
+            {
+                CropHandle::Move => egui::CursorIcon::Move,
+                CropHandle::Resize(0, _) => egui::CursorIcon::ResizeVertical,
+                CropHandle::Resize(_, 0) => egui::CursorIcon::ResizeHorizontal,
+                CropHandle::Resize(x, y) if x == y => egui::CursorIcon::ResizeNwSe,
+                CropHandle::Resize(_, _) => egui::CursorIcon::ResizeNeSw,
+                CropHandle::Draw => egui::CursorIcon::Crosshair,
+            };
+            response.ctx.set_cursor_icon(cursor);
+        }
+        let Some(crop) = self.draft else {
+            return;
+        };
+        let rect = screen(crop);
+        for margin in [
+            egui::Rect::from_min_max(area.min, egui::pos2(area.right(), rect.top())),
+            egui::Rect::from_min_max(egui::pos2(area.left(), rect.bottom()), area.max),
+            egui::Rect::from_min_max(
+                egui::pos2(area.left(), rect.top()),
+                egui::pos2(rect.left(), rect.bottom()),
+            ),
+            egui::Rect::from_min_max(
+                egui::pos2(rect.right(), rect.top()),
+                egui::pos2(area.right(), rect.bottom()),
+            ),
         ] {
-            ui.selectable_value(&mut recipe.ratio, ratio, label);
+            painter.rect_filled(margin, 0., Color32::from_black_alpha(145));
         }
+        let white = egui::Stroke::new(1.5_f32, Color32::WHITE);
+        painter.rect_stroke(rect, 0., white, egui::StrokeKind::Middle);
+        let grid = egui::Stroke::new(1.0_f32, Color32::from_white_alpha(100));
+        for fraction in [1. / 3., 2. / 3.] {
+            let x = rect.left() + rect.width() * fraction;
+            let y = rect.top() + rect.height() * fraction;
+            painter.line_segment(
+                [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+                grid,
+            );
+            painter.line_segment(
+                [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
+                grid,
+            );
+        }
+        for pos in [
+            rect.left_top(),
+            rect.right_top(),
+            rect.left_bottom(),
+            rect.right_bottom(),
+            rect.center_top(),
+            rect.center_bottom(),
+            rect.left_center(),
+            rect.right_center(),
+        ] {
+            let handle = egui::Rect::from_center_size(pos, Vec2::splat(8.));
+            painter.rect(
+                handle,
+                2.,
+                Color32::WHITE,
+                egui::Stroke::new(1.0_f32, Color32::BLACK),
+                egui::StrokeKind::Outside,
+            );
+        }
+    }
+}
+
+fn preview_status(
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    area: egui::Rect,
+    empty: bool,
+    failed: bool,
+) {
+    let message = if failed {
+        "Preview unavailable"
+    } else if empty {
+        "Loading preview"
+    } else {
+        "Refining preview"
+    };
+    let color = ui.visuals().text_color();
+    let text = painter.layout_no_wrap(message.into(), egui::FontId::proportional(13.), color);
+    let width = text.size().x + if failed { 24. } else { 49. };
+    let center = if empty {
+        area.center()
+    } else {
+        area.right_bottom() - Vec2::new(width / 2. + 14., 29.)
+    };
+    let chip = egui::Rect::from_center_size(center, Vec2::new(width, 32.));
+    painter.rect(
+        chip,
+        8.,
+        ui.visuals().panel_fill,
+        ui.visuals().window_stroke,
+        egui::StrokeKind::Inside,
+    );
+    if !failed {
+        egui::Spinner::new()
+            .color(ui.visuals().hyperlink_color)
+            .paint_at(
+                ui,
+                egui::Rect::from_center_size(
+                    chip.left_center() + Vec2::new(17., 0.),
+                    Vec2::splat(14.),
+                ),
+            );
+    }
+    painter.galley(
+        egui::pos2(
+            chip.left() + if failed { 12. } else { 33. },
+            center.y - text.size().y / 2.,
+        ),
+        text,
+        color,
+    );
+}
+
+pub(crate) fn section_title(
+    ui: &mut egui::Ui,
+    icons: &HashMap<&str, TextureHandle>,
+    icon: &str,
+    title: &str,
+) {
+    ui.horizontal(|ui| {
+        if let Some(mark) = icons.get(icon) {
+            ui.image((mark.id(), Vec2::splat(15.)));
+        }
+        ui.strong(title);
     });
-    slider(ui, "White border", &mut recipe.border, 0.0, 15.0);
+}
+
+pub(crate) fn develop_section(
+    ui: &mut egui::Ui,
+    icons: &HashMap<&str, TextureHandle>,
+    key: &str,
+    title: &str,
+    open: bool,
+    contents: impl FnOnce(&mut egui::Ui),
+) {
+    let id = ui.make_persistent_id(title);
+    let mut state =
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, open);
+    if icon_text_button(
+        ui,
+        icons,
+        key,
+        &format!("{}  {title}", if state.is_open() { "−" } else { "+" }),
+        state.is_open(),
+    )
+    .clicked()
+    {
+        state.toggle(ui);
+        state.store(ui.ctx());
+    }
+    state.show_body_unindented(ui, contents);
+}
+
+fn icon_text_button(
+    ui: &mut egui::Ui,
+    icons: &HashMap<&str, TextureHandle>,
+    key: &str,
+    label: &str,
+    selected: bool,
+) -> egui::Response {
+    let button = icons.get(key).map_or_else(
+        || egui::Button::new(label),
+        |icon| egui::Button::image_and_text((icon.id(), Vec2::splat(14.)), label),
+    );
+    ui.add(button.selected(selected))
+}
+
+fn icon_action(
+    ui: &mut egui::Ui,
+    icons: &HashMap<&str, TextureHandle>,
+    key: &str,
+    label: &str,
+) -> egui::Response {
+    icon_text_button(ui, icons, key, label, false)
+}
+
+fn mask_icon(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Brush => "brush",
+        Kind::Linear => "gradient",
+        Kind::Radial => "radial",
+        Kind::Color => "sample",
+    }
+}
+
+fn mask_card(ui: &mut egui::Ui, active: bool, contents: impl FnOnce(&mut egui::Ui)) {
+    let v = ui.visuals();
+    egui::Frame::new()
+        .fill(if active {
+            v.selection.bg_fill.gamma_multiply(0.27)
+        } else {
+            v.faint_bg_color
+        })
+        .stroke(if active {
+            v.selection.stroke
+        } else {
+            v.window_stroke
+        })
+        .corner_radius(9)
+        .inner_margin(8)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            contents(ui);
+        });
+}
+
+fn mask_row(
+    ui: &mut egui::Ui,
+    icons: &HashMap<&str, TextureHandle>,
+    kind: Kind,
+    label: &str,
+    state: &str,
+    active: bool,
+) -> bool {
+    let text = if state.is_empty() {
+        label.to_owned()
+    } else {
+        format!("{label}  ·  {state}")
+    };
+    let button = icons.get(mask_icon(kind)).map_or_else(
+        || egui::Button::new(&text),
+        |icon| egui::Button::image_and_text((icon.id(), Vec2::splat(15.)), &text),
+    );
+    let v = ui.visuals();
+    ui.add_sized(
+        [ui.available_width(), 29.],
+        button
+            .truncate()
+            .stroke(if active {
+                v.selection.stroke
+            } else {
+                v.window_stroke
+            })
+            .selected(active),
+    )
+    .on_hover_text(text)
+    .clicked()
 }
 
 fn unit_rect() -> egui::Rect {

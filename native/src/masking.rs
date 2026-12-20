@@ -91,6 +91,27 @@ impl Default for Mask {
 }
 
 impl Mask {
+    pub fn same_selection(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.invert == other.invert
+            && self.combined_invert == other.combined_invert
+            && self.feather == other.feather
+            && self.start == other.start
+            && self.end == other.end
+            && self.angle == other.angle
+            && self.color == other.color
+            && self.tolerance == other.tolerance
+            && self.strokes == other.strokes
+            && self.components == other.components
+    }
+    pub fn has_shape(&self) -> bool {
+        match self.kind {
+            Kind::Brush => self.strokes.iter().any(|stroke| !stroke.points.is_empty()),
+            Kind::Linear | Kind::Radial => self.start.zip(self.end).is_some_and(|(a, b)| a != b),
+            Kind::Color => true,
+        }
+    }
+
     pub fn new(kind: Kind) -> Self {
         Self {
             name: kind.title().into(),
@@ -162,7 +183,8 @@ impl Mask {
         if self.invert { 1.0 - weight } else { weight }
     }
 
-    pub fn weight(&self, p: Point, rgb: [f32; 4], aspect: f32) -> f32 {
+    #[cfg(test)]
+    fn weight(&self, p: Point, rgb: [f32; 4], aspect: f32) -> f32 {
         let mut coverage = self.shape(p, rgb, aspect);
         for shape in self.components.iter().filter(|s| s.enabled) {
             let v = shape.shape(p, rgb, aspect);
@@ -176,6 +198,208 @@ impl Mask {
             1.0 - coverage
         } else {
             coverage
+        }
+    }
+}
+
+/// Rasterize brush segments only where their feathered footprint can reach.
+pub struct Coverage<'a> {
+    mask: &'a Mask,
+    brush: Option<Vec<f32>>,
+    components: Vec<Coverage<'a>>,
+}
+
+impl<'a> Coverage<'a> {
+    pub fn new(
+        mask: &'a Mask,
+        width: usize,
+        height: usize,
+        stale: &impl Fn() -> bool,
+    ) -> Option<Self> {
+        Self::prepare(mask, width, height, stale, true)
+    }
+
+    fn prepare(
+        mask: &'a Mask,
+        width: usize,
+        height: usize,
+        stale: &impl Fn() -> bool,
+        combined: bool,
+    ) -> Option<Self> {
+        let brush = if mask.kind == Kind::Brush && !mask.strokes.is_empty() {
+            Some(raster_brush(mask, width, height, stale)?)
+        } else {
+            None
+        };
+        let components = if combined {
+            mask.components
+                .iter()
+                .filter(|shape| shape.enabled)
+                .map(|shape| Self::prepare(shape, width, height, stale, false))
+                .collect::<Option<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
+        Some(Self {
+            mask,
+            brush,
+            components,
+        })
+    }
+
+    fn shape(&self, index: usize, point: Point, color: [f32; 4], aspect: f32) -> f32 {
+        if let Some(brush) = &self.brush {
+            let weight = brush[index];
+            if self.mask.invert {
+                1.0 - weight
+            } else {
+                weight
+            }
+        } else {
+            self.mask.shape(point, color, aspect)
+        }
+    }
+
+    pub fn weight(&self, index: usize, width: usize, height: usize, color: [f32; 4]) -> f32 {
+        let point = Point {
+            x: (index % width) as f32 / width as f32,
+            y: (index / width) as f32 / height as f32,
+        };
+        let aspect = width as f32 / height as f32;
+        let mut coverage = self.shape(index, point, color, aspect);
+        for shape in &self.components {
+            let value = shape.shape(index, point, color, aspect);
+            coverage = match shape.mask.combine {
+                Combine::Add => coverage + (1.0 - coverage) * value,
+                Combine::Subtract => coverage * (1.0 - value),
+                Combine::Intersect => coverage * value,
+            };
+        }
+        if self.mask.combined_invert {
+            1.0 - coverage
+        } else {
+            coverage
+        }
+    }
+}
+
+fn raster_brush(
+    mask: &Mask,
+    width: usize,
+    height: usize,
+    stale: &impl Fn() -> bool,
+) -> Option<Vec<f32>> {
+    let mut result = vec![0.0; width * height];
+    let mut stroke_weights = vec![0.0_f32; width * height];
+    let mut touched = Vec::new();
+    let w = width as f32;
+    let h = height as f32;
+    let aspect = w / h;
+    let feather = (mask.feather * 0.01).clamp(0.01, 1.0);
+    for stroke in &mask.strokes {
+        let radius = stroke.size.max(0.0001) * aspect.min(1.0);
+        let rx = radius / aspect;
+        let mut previous = None;
+        for &b in &stroke.points {
+            if stale() {
+                return None;
+            }
+            let a: Point = previous.unwrap_or(b);
+            previous = Some(b);
+            let dx = (b.x - a.x) * aspect;
+            let dy = b.y - a.y;
+            let denom = (dx * dx + dy * dy).max(1e-10);
+            let x0 = ((a.x.min(b.x) - rx) * w).floor().clamp(0.0, w) as usize;
+            let x1 = ((a.x.max(b.x) + rx) * w).ceil().clamp(0.0, w) as usize;
+            let y0 = ((a.y.min(b.y) - radius) * h).floor().clamp(0.0, h) as usize;
+            let y1 = ((a.y.max(b.y) + radius) * h).ceil().clamp(0.0, h) as usize;
+            for py in y0..y1 {
+                let y = py as f32 / h - a.y;
+                for px in x0..x1 {
+                    let x = (px as f32 / w - a.x) * aspect;
+                    let t = ((x * dx + y * dy) / denom).clamp(0.0, 1.0);
+                    let distance = (x - t * dx).hypot(y - t * dy);
+                    let weight = ((1.0 - distance / radius) / feather).clamp(0.0, 1.0);
+                    if weight > 0.0 {
+                        let index = py * width + px;
+                        if stroke_weights[index] == 0.0 {
+                            touched.push(index);
+                        }
+                        stroke_weights[index] = stroke_weights[index].max(weight);
+                    }
+                }
+            }
+        }
+        for index in touched.drain(..) {
+            let weight = std::mem::take(&mut stroke_weights[index]);
+            let alpha = &mut result[index];
+            *alpha = if stroke.erase {
+                *alpha * (1.0 - weight)
+            } else {
+                *alpha + (1.0 - *alpha) * weight
+            };
+        }
+    }
+    Some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rasterized_brush_matches_stroke_math() {
+        let points: Vec<_> = (0..96)
+            .map(|i| Point {
+                x: 0.10 + i as f32 / 140.0,
+                y: 0.45 + (i as f32 * 0.11).sin() * 0.12,
+            })
+            .collect();
+        let mut mask = Mask {
+            kind: Kind::Brush,
+            strokes: vec![
+                Stroke {
+                    points: points.clone(),
+                    size: 0.035,
+                    erase: false,
+                },
+                Stroke {
+                    points: points[25..52].to_vec(),
+                    size: 0.016,
+                    erase: true,
+                },
+            ],
+            ..Mask::default()
+        };
+        mask.components.push(Mask {
+            combine: Combine::Intersect,
+            start: Some(Point { x: 0.0, y: 0.0 }),
+            end: Some(Point { x: 1.0, y: 1.0 }),
+            ..Mask::default()
+        });
+        for (w, h) in [(256, 160), (160, 256)] {
+            let started = std::time::Instant::now();
+            let expected: Vec<_> = (0..w * h)
+                .map(|i| {
+                    mask.weight(
+                        Point {
+                            x: (i % w) as f32 / w as f32,
+                            y: (i / w) as f32 / h as f32,
+                        },
+                        [0.5; 4],
+                        w as f32 / h as f32,
+                    )
+                })
+                .collect();
+            let old = started.elapsed();
+            let started = std::time::Instant::now();
+            let prepared = Coverage::new(&mask, w, h, &|| false).unwrap();
+            let actual: Vec<_> = (0..w * h)
+                .map(|i| prepared.weight(i, w, h, [0.5; 4]))
+                .collect();
+            let new = started.elapsed();
+            assert_eq!(actual, expected);
+            println!("{w}×{h}: stroke math {old:.2?}, rasterized {new:.2?}");
         }
     }
 }
