@@ -1,3 +1,13 @@
+# Lith 0.24.1
+
+**[Download Windows](https://github.com/skarn03/lith/releases/latest/download/Lith-Windows.exe)** · **[Download Mac (Apple Silicon)](https://github.com/skarn03/lith/releases/latest/download/Lith-Mac-AppleSilicon.dmg)** · **[Download Mac (Intel)](https://github.com/skarn03/lith/releases/latest/download/Lith-Mac-Intel.dmg)**
+
+Select a look and adjust the new **Strength** slider from 0% to 100% to preview it live. **Apply look** saves the chosen strength, and **Cancel** leaves your edits as they were.
+
+Windows receives in-app updates. Mac builds are ad-hoc signed and require manual installation from the update notification.
+
+---
+
 # Lith 0.24.0
 
 **[Download Windows](https://github.com/skarn03/lith/releases/latest/download/Lith-Windows.exe)** · **[Download Mac (Apple Silicon)](https://github.com/skarn03/lith/releases/latest/download/Lith-Mac-AppleSilicon.dmg)** · **[Download Mac (Intel)](https://github.com/skarn03/lith/releases/latest/download/Lith-Mac-Intel.dmg)**
